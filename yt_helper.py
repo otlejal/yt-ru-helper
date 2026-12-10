@@ -243,9 +243,27 @@ def find_ffmpeg() -> tuple[str | None, str | None]:
 
 def load_config() -> dict:
     try:
-        return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {}
+        cfg = {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    # папка могла быть удалена (или это был временный каталог) — не наследуем мусор
+    folder = cfg.get("folder")
+    try:
+        folder_ok = bool(folder) and Path(str(folder)).is_dir()
+    except OSError:
+        folder_ok = False
+    if not folder_ok:
+        cfg["folder"] = DEFAULT_FOLDER
+    if cfg.get("mode") not in ("av", "audio"):
+        cfg["mode"] = "av"
+    if not cfg.get("cookies"):
+        cfg["cookies"] = "нет"
+    # контейнер и обрезку не запоминаем: они зависят от выбора в конкретной сессии
+    for key in ("container", "trim_start", "trim_end", "trim_precise"):
+        cfg.pop(key, None)
+    return cfg
 
 
 def save_config(cfg: dict) -> None:
@@ -487,6 +505,8 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         self.proc: subprocess.Popen | None = None
         self.q: queue.Queue = queue.Queue()
         self.last_file: Path | None = None
+        self.ctx: dict | None = None
+        self._stopping = False
         self.busy = False
         self.ffmpeg_path, self.ffmpeg_dir = find_ffmpeg()
 
@@ -626,7 +646,7 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
 
         self.video_var = tk.StringVar()
         self.audio_var = tk.StringVar()
-        self.container_var = tk.StringVar(value=self.cfg.get("container", "mp4"))
+        self.container_var = tk.StringVar(value="mp4")
         self.folder_var = tk.StringVar(value=self.cfg.get("folder", DEFAULT_FOLDER))
         self.cookies_var = tk.StringVar(value=self.cfg.get("cookies", "нет"))
         self.mode_var = tk.StringVar(value=self.cfg.get("mode", "av"))
@@ -672,9 +692,9 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         trim.columnconfigure(4, weight=1)
         ttk.Label(trim, text="Обрезка по времени", style="H2.TLabel").grid(
             row=0, column=0, sticky="w", padx=(0, 12))
-        self.trim_start_var = tk.StringVar(value=self.cfg.get("trim_start", ""))
-        self.trim_end_var = tk.StringVar(value=self.cfg.get("trim_end", ""))
-        self.trim_precise_var = tk.BooleanVar(value=bool(self.cfg.get("trim_precise", False)))
+        self.trim_start_var = tk.StringVar(value="")
+        self.trim_end_var = tk.StringVar(value="")
+        self.trim_precise_var = tk.BooleanVar(value=False)
 
         ttk.Label(trim, text="с", style="CardMuted.TLabel").grid(row=0, column=1, padx=(0, 4))
         e1 = ttk.Entry(trim, textvariable=self.trim_start_var, width=11)
@@ -801,9 +821,13 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
                 elif kind == "error":
                     self.busy = False
                     self.set_busy(False)
-                    self.status("Ошибка", BAD)
-                    self.write_log(payload[0])
-                    messagebox.showerror(APP_NAME, payload[0][:1500])
+                    if self._stopping:
+                        self.write_log(payload[0])
+                        self.status("Остановлено", WARN)
+                    else:
+                        self.status("Ошибка", BAD)
+                        self.write_log(payload[0])
+                        messagebox.showerror(APP_NAME, payload[0][:1500])
                 elif kind == "done":
                     self.busy = False
                     self.set_busy(False)
@@ -969,6 +993,20 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
 
         audio_only = self.mode_var.get() == "audio"
         set_lang = a["code"] not in ("und", "", None)
+        if not self.ffmpeg_path:
+            if not audio_only:
+                raise RuntimeError(
+                    "Для «Видео + звук» нужен ffmpeg.\n\n"
+                    "Без него YouTube отдаёт дорожки отдельными файлами, и склеить их "
+                    "в один MP4 невозможно — приложение сохранило бы видео и звук "
+                    "двумя файлами.\n\n"
+                    "Поставьте ffmpeg (choco install ffmpeg) или выберите "
+                    "«Только звук (без видео)».")
+            if self.container_var.get() == "mp3":
+                raise RuntimeError(
+                    "Для MP3 нужен ffmpeg (перекодирование).\n"
+                    "Поставьте ffmpeg или выберите формат M4A — он сохраняется без "
+                    "перекодирования.")
         if audio_only:
             container = self.container_var.get()
             cmd += ["-f", a["id"], "--extract-audio", "--audio-format", container,
@@ -1002,14 +1040,19 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
                     "ffmpeg не найден. Без него нельзя склеить видео со звуком "
                     "и проставить тег языка.\n\nВсё равно продолжить?"):
                 return
-        self.cfg.update({"folder": self.folder_var.get(), "container": self.container_var.get(),
-                         "cookies": self.cookies_var.get(), "mode": self.mode_var.get(),
-                         "trim_start": self.trim_start_var.get(),
-                         "trim_end": self.trim_end_var.get(),
-                         "trim_precise": bool(self.trim_precise_var.get())})
+        if not self.ffmpeg_path and self.mode_var.get() != "audio":
+            messagebox.showerror(
+                APP_NAME,
+                "ffmpeg не найден — склеить видео со звуком в один файл нельзя.\n\n"
+                "Поставьте ffmpeg: choco install ffmpeg\n"
+                "или выберите «Только звук (без видео)».")
+            return
+        self.cfg.update({"folder": self.folder_var.get(), "cookies": self.cookies_var.get(),
+                         "mode": self.mode_var.get()})
         save_config(self.cfg)
 
         self.last_file = None
+        self._stopping = False
         self.set_busy(True)
         self.pb["value"] = 0
         self.status("Запускаю загрузку…", ACCENT)
@@ -1024,7 +1067,12 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
                            f"{' (точная)' if self.trim_precise_var.get() else ''}")
         ctx = {"folder": self.folder_var.get() or DEFAULT_FOLDER,
                "audio_only": self.mode_var.get() == "audio",
+               "mode": self.mode_var.get(),
                "vid": (self.info or {}).get("id")}
+        self.ctx = ctx
+        stale = self._cleanup_fragments(ctx)
+        if stale:
+            self.write_log(f"— подчистил остатки прошлых попыток: {stale}")
         threading.Thread(target=self._download_worker, args=(cmd, sel, ctx), daemon=True).start()
 
     def _download_worker(self, cmd: list[str], sel: dict, ctx: dict) -> None:
@@ -1048,9 +1096,24 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
                 path = self.last_file
                 if not (path and Path(path).exists()):
                     path = self._find_output(ctx)
-                if path and Path(path).exists():
+                ok = bool(path and Path(path).exists())
+                if ok:
                     self._tag_and_report(path, sel)
+                    ok = self._verify_output(path, ctx)
+                if ok:
+                    dropped = self._cleanup_fragments(ctx, keep=path)
+                    if dropped:
+                        self.q.put(("log", f"  убрано служебных файлов: {dropped}"))
+                else:
+                    left = self._find_fragments(ctx)
+                    if left:
+                        self.q.put(("log", "⚠ Потоки остались отдельными файлами: "
+                                           + ", ".join(p.name for p in left)))
+                        self.q.put(("log", "  включите ffmpeg и повторите загрузку — "
+                                           "либо удалите эти файлы вручную"))
                 self.q.put(("done", path))
+            elif self._stopping:
+                self.q.put(("log", "(загрузка прервана пользователем)"))
             else:
                 self.q.put(("error", f"yt-dlp завершился с кодом {rc}. "
                                      f"Подробности в логе выше."))
@@ -1110,6 +1173,8 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         for p in entries:
             if not p.is_file() or p.suffix.lower() in (".part", ".ytdl", ".temp"):
                 continue
+            if re.search(r"\.f[\d-]+\.", p.name):  # отдельный поток, а не склейка
+                continue
             if vid and needle not in p.name:
                 continue
             suffix = p.suffix.lower()
@@ -1119,6 +1184,51 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
                 continue
             candidates.append(p)
         return max(candidates, key=lambda p: p.stat().st_mtime) if candidates else None
+
+    # ── служебные файлы yt-dlp (отдельные потоки) ────────────────────────────
+    def _find_fragments(self, ctx: dict, keep: Path | None = None) -> list[Path]:
+        """Недокачанные части и раздельные потоки (foo.f137.mp4, *.part, *.ytdl)."""
+        folder = Path(ctx.get("folder") or DEFAULT_FOLDER)
+        vid = ctx.get("vid") or ""
+        keep_name = Path(keep).name if keep else None
+        found: list[Path] = []
+        try:
+            entries = list(folder.iterdir())
+        except OSError:
+            return found
+        for p in entries:
+            if not p.is_file() or p.name == keep_name:
+                continue
+            if vid and f"[{vid}]" not in p.name:
+                continue
+            if p.suffix.lower() in (".part", ".ytdl", ".temp") or re.search(r"\.f[\d-]+\.", p.name):
+                found.append(p)
+        return found
+
+    def _cleanup_fragments(self, ctx: dict, keep: Path | None = None) -> int:
+        removed = 0
+        for p in self._find_fragments(ctx, keep):
+            try:
+                p.unlink()
+                removed += 1
+            except OSError:
+                pass
+        return removed
+
+    def _verify_output(self, path: Path, ctx: dict) -> bool:
+        """Проверяет, что получился один файл с нужным набором дорожек."""
+        media = probe_media(path)
+        if not media:
+            return True  # нет ffprobe — не мешаем работать
+        if ctx.get("mode") == "audio":
+            if media.get("video"):
+                self.q.put(("log", "⚠ В файле оказалось видео — ожидался только звук"))
+            return True
+        if not media.get("video") or not media.get("audio"):
+            missing = "видео" if not media.get("video") else "звука"
+            self.q.put(("log", f"⚠ В итоговом файле нет {missing} — склейка не удалась"))
+            return False
+        return True
 
     def _tag_and_report(self, path: Path, sel: dict) -> None:
         code = sel["audio"]["code"]
@@ -1276,6 +1386,8 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
             return
 
         self.last_file = out
+        self._stopping = False
+        self.ctx = None
         self.set_busy(True)
         self.pb["value"] = 0
         self.status("Вырезаю фрагмент…", ACCENT)
@@ -1314,6 +1426,8 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
             if rc == 0 and out.exists():
                 self.q.put(("log", f"✓ {out.name}  ({fmt_bytes(out.stat().st_size)})"))
                 self.q.put(("done", out))
+            elif self._stopping:
+                self.q.put(("log", "(обрезка прервана пользователем)"))
             else:
                 self.q.put(("error", f"ffmpeg завершился с кодом {rc}. "
                                      f"Подробности в логе выше."))
@@ -1329,8 +1443,14 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
 
     def stop(self) -> None:
         if self.proc:
+            self._stopping = True
             self.write_log("— останавливаю…")
             kill_tree(self.proc)
+            ctx = getattr(self, "ctx", None)
+            if ctx:
+                removed = self._cleanup_fragments(ctx)
+                if removed:
+                    self.write_log(f"— удалено недокачанных файлов: {removed}")
         self.set_busy(False)
         self.status("Остановлено", WARN)
 

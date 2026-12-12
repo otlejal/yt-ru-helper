@@ -64,6 +64,16 @@ PROG_TPL = (
 )
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
+# Windows VK-коды: одинаковы для любой раскладки (V=86 даже когда на клавише «м»)
+VK_ACTIONS = {65: "all", 67: "copy", 86: "paste", 88: "cut"}
+# запасной вариант — по символу, если код клавиши не пришёл
+KEYSYM_ACTIONS = {
+    "v": "paste", "cyrillic_em": "paste", "cyrillic_ve": "paste",
+    "c": "copy", "cyrillic_es": "copy", "cyrillic_tse": "copy",
+    "x": "cut", "cyrillic_che": "cut",
+    "a": "all", "cyrillic_ef": "all",
+}
+
 # ffmpeg пишет тег языка только трёхбуквенным кодом ISO 639-2/B
 ISO639_2 = {
     "ru": "rus", "uk": "ukr", "en": "eng", "ar": "ara", "bn": "ben", "de": "deu",
@@ -512,6 +522,7 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
 
         self._style()
         self._build()
+        self.bind("<Control-KeyPress>", self._window_ctrl)
         self.after(120, self._poll)
         threading.Thread(target=self._boot, daemon=True).start()
 
@@ -610,6 +621,99 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         self.lbl_footer.grid(row=6, column=0, sticky="w", pady=(8, 0))
 
     # ── вкладка «скачать» ────────────────────────────────────────────────────
+    # ── ввод: в Tk 9 у ttk.Entry нет Ctrl+V/C/X/A и меню по правой кнопке ──────
+    def _paste_into(self, widget, then=None) -> str:
+        """Вставляет текст из буфера в позицию курсора."""
+        try:
+            data = self.clipboard_get()
+        except tk.TclError:
+            self.status("В буфере обмена пусто или он занят другим приложением", WARN)
+            return "break"
+        data = " ".join(str(data).split())  # убираем переводы строк из ссылок
+        if not data:
+            return "break"
+        try:
+            if widget.selection_present():
+                widget.delete("sel.first", "sel.last")
+            widget.insert("insert", data)
+            widget.icursor("end")
+            widget.xview_moveto(1.0)
+        except tk.TclError:
+            pass
+        if then:
+            then()
+        return "break"
+
+    def _cursor_to(self, widget, where) -> str:
+        try:
+            widget.icursor(where)
+            widget.xview_moveto(0.0 if where == 0 else 1.0)
+        except tk.TclError:
+            pass
+        return "break"
+
+    def _bind_editing(self, widget, then=None) -> None:
+        """Горячие клавиши ввода, не зависящие от раскладки (RU/EN/...)."""
+        widget.bind("<Control-KeyPress>", lambda e, w=widget: self._on_ctrl(e, w, then))
+        widget.bind("<Shift-Insert>", lambda _e, w=widget: self._paste_into(w, then))
+        widget.bind("<Control-Insert>", lambda _e, w=widget: (w.event_generate("<<Copy>>"), "break")[1])
+        widget.bind("<Home>", lambda _e, w=widget: self._cursor_to(w, 0))
+        widget.bind("<End>", lambda _e, w=widget: self._cursor_to(w, "end"))
+
+        menu = tk.Menu(self, tearoff=0, bg=FIELD, fg=FG, activebackground=ACCENT,
+                       activeforeground="#ffffff", bd=0, relief="flat")
+        menu.add_command(label="Вставить", command=lambda: self._paste_into(widget, then))
+        menu.add_command(label="Копировать",
+                         command=lambda: widget.event_generate("<<Copy>>"))
+        menu.add_command(label="Вырезать", command=lambda: widget.event_generate("<<Cut>>"))
+        menu.add_separator()
+        menu.add_command(label="Выделить всё",
+                         command=lambda: widget.event_generate("<<SelectAll>>"))
+
+        def popup(event, m=menu):
+            try:
+                m.tk_popup(event.x_root, event.y_root)
+            finally:
+                m.grab_release()
+            return "break"
+
+        widget.bind("<Button-3>", popup)
+        widget._ctx_menu = menu  # держим ссылку, иначе меню соберёт сборщик мусора
+
+    def _window_ctrl(self, event):
+        """Ctrl+V, нажатый «где-то в окне», вставляет ссылку в поле URL."""
+        w = self.focus_get()
+        if w is not None and w.winfo_class() in ("TEntry", "Entry", "Text", "TCombobox"):
+            return None  # виджет обработает сам
+        action = VK_ACTIONS.get(getattr(event, "keycode", None)) or \
+            KEYSYM_ACTIONS.get(str(getattr(event, "keysym", "")).lower())
+        if action == "paste":
+            try:
+                self.nb.select(self.tab_dl)
+            except tk.TclError:
+                pass
+            self.entry.focus_set()
+            return self._paste_into(self.entry, self._after_url_paste)
+        return None
+
+    def _on_ctrl(self, event, widget, then=None):
+        """Ctrl+V/C/X/A по физической клавише: работает и на русской раскладке."""
+        action = VK_ACTIONS.get(getattr(event, "keycode", None))
+        if action is None:
+            action = KEYSYM_ACTIONS.get(str(getattr(event, "keysym", "")).lower())
+        if action == "paste":
+            return self._paste_into(widget, then)
+        if action == "copy":
+            widget.event_generate("<<Copy>>")
+            return "break"
+        if action == "cut":
+            widget.event_generate("<<Cut>>")
+            return "break"
+        if action == "all":
+            widget.event_generate("<<SelectAll>>")
+            return "break"
+        return None
+
     def _build_download_tab(self, t: ttk.Frame) -> None:
         t.columnconfigure(0, weight=1)
 
@@ -620,9 +724,12 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         self.entry = ttk.Entry(row, textvariable=self.url_var, font=("Segoe UI", 11))
         self.entry.grid(row=0, column=0, sticky="ew")
         self.entry.bind("<Return>", lambda _e: self.start_analyze())
-        self.entry.bind("<<Paste>>", lambda _e: self.after(80, self.start_analyze))
+        self.entry.bind("<<Paste>>", lambda _e: self._after_url_paste())
+        self._bind_editing(self.entry, then=self._after_url_paste)
+        ttk.Button(row, text="Вставить", command=lambda: self._paste_into(
+            self.entry, self._after_url_paste)).grid(row=0, column=1, padx=(8, 0))
         self.btn_check = ttk.Button(row, text="Проверить", command=self.start_analyze)
-        self.btn_check.grid(row=0, column=1, padx=(8, 0))
+        self.btn_check.grid(row=0, column=2, padx=(6, 0))
 
         card = ttk.Frame(t, style="Card.TFrame", padding=14)
         card.grid(row=1, column=0, sticky="ew", pady=(10, 0))
@@ -730,7 +837,10 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         self.entry_file.grid(row=0, column=0, sticky="ew")
         self.entry_file.bind("<Return>", self.on_file_selected)
         self.entry_file.bind("<FocusOut>", self.on_file_selected)
-        ttk.Button(src, text="Выбрать файл", command=self.pick_file).grid(row=0, column=1, padx=(8, 0))
+        self._bind_editing(self.entry_file)
+        ttk.Button(src, text="Вставить", command=lambda: self._paste_into(
+            self.entry_file, self.on_file_selected)).grid(row=0, column=1, padx=(8, 0))
+        ttk.Button(src, text="Выбрать файл", command=self.pick_file).grid(row=0, column=2, padx=(6, 0))
 
         self.lbl_file = ttk.Label(t, text="Видео или аудиофайл на диске — mp4, mkv, webm, m4a, mp3…",
                                   style="Muted.TLabel")
@@ -845,6 +955,13 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         self.btn_stop.configure(state="normal" if value else "disabled")
 
     # ── анализ ───────────────────────────────────────────────────────────────
+    def _after_url_paste(self) -> None:
+        """После вставки ссылки сразу запускаем проверку."""
+        if self.busy:
+            return
+        if "youtu" in self.url_var.get().strip().lower():
+            self.after(120, self.start_analyze)
+
     def start_analyze(self) -> None:
         if self.busy:
             return

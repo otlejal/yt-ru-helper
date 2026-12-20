@@ -4,6 +4,9 @@
 YT-RU-Helper — скачивание видео с YouTube вместе с нужной языковой дорожкой
 (в первую очередь — русским автодубляжем), на базе yt-dlp + ffmpeg.
 
+Умеет: очередь с параллельными загрузками, только звук, обрезку по времени,
+вырезание фрагментов из готовых файлов.
+
 Запуск: двойной клик по «Запустить.bat» (или: python yt_helper.py).
 Проверка логики без окна: python yt_helper.py --selftest <url>
 """
@@ -23,7 +26,13 @@ import urllib.request
 from pathlib import Path
 
 APP_NAME = "YT-RU-Helper"
-APP_DIR = Path(__file__).resolve().parent
+if getattr(sys, "frozen", False):
+    # запущено как .exe (PyInstaller): exe лежит рядом с папкой bin, а ресурсы — во временной распаковке
+    APP_DIR = Path(sys.executable).resolve().parent
+    RES_DIR = Path(getattr(sys, "_MEIPASS", str(APP_DIR)))
+else:
+    APP_DIR = Path(__file__).resolve().parent
+    RES_DIR = APP_DIR
 BIN_DIR = APP_DIR / "bin"
 YTDLP = BIN_DIR / "yt-dlp.exe"
 YTDLP_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
@@ -33,18 +42,27 @@ CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 DEFAULT_FOLDER = str(Path.home() / "Downloads" / "yt")
 
+
+def resource_path(rel: str) -> Path:
+    p = RES_DIR / rel
+    return p if p.exists() else APP_DIR / rel
+
 # ── оформление ────────────────────────────────────────────────────────────────
-BG = "#14161a"
-CARD = "#1b1f27"
-FIELD = "#232833"
-FG = "#e7eaf0"
-MUTED = "#98a2b3"
+BG = "#0e1116"
+CARD = "#161a21"
+FIELD = "#212734"
+FIELD_HOVER = "#2b3242"
+FG = "#e8ecf3"
+MUTED = "#93a0b4"
 ACCENT = "#4c8bf5"
-ACCENT_HOVER = "#5f97f7"
+ACCENT_HOVER = "#6aa1ff"
 GOOD = "#3ecf8e"
 WARN = "#f5a524"
-BAD = "#f0616d"
-BORDER = "#2c323d"
+BAD = "#ff6b7a"
+BORDER = "#2a3140"
+SELECT = "#263a5c"
+TAB_IDLE = "#1c222c"
+LOGC = "#0a0d12"
 
 LANG_NAMES = {
     "ru": "Русский", "uk": "Украинский", "en": "Английский", "ar": "Арабский",
@@ -270,6 +288,11 @@ def load_config() -> dict:
         cfg["mode"] = "av"
     if not cfg.get("cookies"):
         cfg["cookies"] = "нет"
+    try:
+        par = int(cfg.get("parallel", 2))
+    except (TypeError, ValueError):
+        par = 2
+    cfg["parallel"] = max(1, min(6, par))
     # контейнер и обрезку не запоминаем: они зависят от выбора в конкретной сессии
     for key in ("container", "trim_start", "trim_end", "trim_precise"):
         cfg.pop(key, None)
@@ -352,6 +375,127 @@ def ensure_ytdlp(log=print) -> bool:
         return False
 
 
+# компактные .gz-сборки (FFmpeg 6.1.1, по ~28 МБ каждая) — основной источник
+FFMPEG_GZ = {
+    "ffmpeg.exe": "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-win32-x64.gz",
+    "ffprobe.exe": "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffprobe-win32-x64.gz",
+}
+# запасные zip-сборки (свежий FFmpeg, ~114–190 МБ, берём из них только 2 exe)
+FFMPEG_ZIP_URLS = (
+    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+)
+
+
+def _download_file(url: str, dest: Path, log, label: str, timeout: int = 40) -> int:
+    """Качает url в dest с логом прогресса каждые 10%. Возвращает число байт."""
+    req = urllib.request.Request(url, headers={"User-Agent": f"{APP_NAME}/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest, "wb") as fh:
+        size = int(resp.headers.get("Content-Length") or 0)
+        got = 0
+        last = -1
+        while True:
+            chunk = resp.read(1 << 18)
+            if not chunk:
+                break
+            fh.write(chunk)
+            got += len(chunk)
+            if size:
+                step = got * 100 // size
+                if step >= last + 10:
+                    last = step
+                    log(f"  {label}: {step}% ({fmt_bytes(got)} из {fmt_bytes(size)})")
+    return got
+
+
+def install_ffmpeg(log=print) -> tuple[str | None, str | None]:
+    """Ставит ffmpeg.exe и ffprobe.exe в папку bin рядом с программой.
+
+    Права администратора не нужны, ничего не прописывается в систему.
+    Сначала пробует компактные .gz с GitHub, затем zip-сборки (gyan.dev / BtbN).
+    Возвращает (путь к ffmpeg, папка) или (None, None).
+    """
+    if os.name != "nt":
+        return None, None
+    import gzip
+    import tempfile
+    import zipfile
+
+    BIN_DIR.mkdir(parents=True, exist_ok=True)
+    tmp_dir = Path(tempfile.gettempdir())
+    ff_exe = BIN_DIR / "ffmpeg.exe"
+    fp_exe = BIN_DIR / "ffprobe.exe"
+
+    def works() -> bool:
+        if not ff_exe.is_file():
+            return False
+        try:
+            res = subprocess.run([str(ff_exe), "-version"], capture_output=True,
+                                 creationflags=CREATE_NO_WINDOW, timeout=30)
+            return res.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def cleanup() -> None:
+        for p in (ff_exe, fp_exe):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+    # 1) компактные .gz (ffmpeg + ffprobe, ~56 МБ суммарно)
+    for attempt in (1, 2):
+        try:
+            suffix = f" (попытка {attempt})" if attempt > 1 else ""
+            log(f"Скачиваю ffmpeg → {BIN_DIR}{suffix}")
+            for i, (name, url) in enumerate(FFMPEG_GZ.items(), 1):
+                gz = tmp_dir / f"ytrh_{name}.gz"
+                try:
+                    _download_file(url, gz, log, f"{name} ({i}/2)")
+                    with gzip.open(gz, "rb") as src, open(BIN_DIR / name, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                finally:
+                    try:
+                        gz.unlink()
+                    except OSError:
+                        pass
+            if works():
+                log("✓ ffmpeg установлен" + (" (+ ffprobe)" if fp_exe.is_file() else ""))
+                return str(ff_exe), str(BIN_DIR)
+            log("скачанный ffmpeg не запускается — пробую другой источник")
+        except Exception as exc:  # noqa: BLE001
+            log(f"Не удалось скачать ffmpeg с GitHub: {exc}")
+        cleanup()
+
+    # 2) zip-сборки (свежий FFmpeg с gyan.dev, зеркало BtbN)
+    tmp_zip = tmp_dir / "yt_ru_helper_ffmpeg.zip"
+    for url in FFMPEG_ZIP_URLS:
+        try:
+            log(f"Скачиваю ffmpeg (zip) → {BIN_DIR}")
+            _download_file(url, tmp_zip, log, "ffmpeg zip")
+            found: dict[str, str] = {}
+            with zipfile.ZipFile(tmp_zip) as zf:
+                for name in zf.namelist():
+                    base = name.replace("\\", "/").rsplit("/", 1)[-1].lower()
+                    if base in ("ffmpeg.exe", "ffprobe.exe") and base not in found:
+                        found[base] = name
+                for base, member in found.items():
+                    with zf.open(member) as src, open(BIN_DIR / base, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+            try:
+                tmp_zip.unlink()
+            except OSError:
+                pass
+            if works():
+                log("✓ ffmpeg установлен" + (" (+ ffprobe)" if fp_exe.is_file() else ""))
+                return str(ff_exe), str(BIN_DIR)
+            log("в архиве нет рабочего ffmpeg.exe")
+        except Exception as exc:  # noqa: BLE001
+            log(f"Не удалось скачать ffmpeg ({url}): {exc}")
+        cleanup()
+    return None, None
+
+
 def ytdlp_version() -> str:
     try:
         out = subprocess.run([str(YTDLP), "--version"], capture_output=True,
@@ -359,6 +503,34 @@ def ytdlp_version() -> str:
         return out.stdout.decode("utf-8", "replace").strip()
     except (OSError, subprocess.SubprocessError):
         return "—"
+
+
+def update_ytdlp() -> tuple[bool, str]:
+    """Обновляет yt-dlp.exe его собственным механизмом `-U`.
+
+    Возвращает (обновился_ли, сообщение). Сообщение пустое, если версия свежая.
+    """
+    if not YTDLP.is_file():
+        return False, "yt-dlp.exe не найден"
+    try:
+        out = subprocess.run([str(YTDLP), "-U"], capture_output=True,
+                             creationflags=CREATE_NO_WINDOW, timeout=180)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"не удалось проверить обновление: {exc}"
+    raw = (out.stdout or b"") + (out.stderr or b"")
+    lines = [ANSI_RE.sub("", ln).strip() for ln in raw.decode("utf-8", "replace").splitlines()]
+    lines = [ln for ln in lines if ln]
+    joined = "\n".join(lines)
+    low = joined.lower()
+    if "updated yt-dlp to version" in low or "updated yt-dlp to" in low:
+        hit = [ln for ln in lines if "updated" in ln.lower()]
+        return True, (hit[-1] if hit else "yt-dlp обновлён")
+    if "is up to date" in low:
+        return False, ""
+    if out.returncode != 0:
+        tail = lines[-1] if lines else f"код {out.returncode}"
+        return False, f"обновление не удалось: {tail[:200]}"
+    return False, ""
 
 
 # ── разбор метаданных ─────────────────────────────────────────────────────────
@@ -505,20 +677,41 @@ except ImportError:  # pragma: no cover
 class App(tk.Tk if tk else object):  # type: ignore[misc]
     def __init__(self):
         super().__init__()
-        self.title("YT-RU-Helper — видео + русская дорожка")
-        self.geometry("880x760")
-        self.minsize(760, 620)
+        self.title("YT-RU-Helper — видео, звук, очередь")
+        self.geometry("1060x940")
+        self.minsize(940, 760)
         self.configure(bg=BG)
 
         self.cfg = load_config()
         self.info: dict | None = None
-        self.proc: subprocess.Popen | None = None
+        self.analyzing = False
+        self._pending_url: str | None = None
+
+        # очередь загрузок
+        self.tasks: dict[int, dict] = {}
+        self.task_order: list[int] = []
+        self._next_tid = 1
+
+        # вырезание из файла
+        self.cut_busy = False
+        self.cut_proc: subprocess.Popen | None = None
+        self._cut_stopping = False
+        self.cut_last_file: Path | None = None
+
         self.q: queue.Queue = queue.Queue()
         self.last_file: Path | None = None
-        self.ctx: dict | None = None
-        self._stopping = False
-        self.busy = False
         self.ffmpeg_path, self.ffmpeg_dir = find_ffmpeg()
+
+        self.parallel_var = tk.StringVar(value=str(self.cfg.get("parallel", 2)))
+        self._updating_ytdlp = False
+        self._installing_ffmpeg = False
+
+        try:
+            icon = resource_path("assets/icon.ico")
+            if icon.is_file():
+                self.iconbitmap(default=str(icon))
+        except tk.TclError:
+            pass
 
         self._style()
         self._build()
@@ -533,57 +726,155 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
             self.style.theme_use("clam")
         except tk.TclError:
             pass
+        s = self.style
         f = ("Segoe UI", 10)
-        self.style.configure(".", background=BG, foreground=FG, font=f, borderwidth=0)
-        self.style.configure("TFrame", background=BG)
-        self.style.configure("Card.TFrame", background=CARD)
-        self.style.configure("TLabel", background=BG, foreground=FG, font=f)
-        self.style.configure("Card.TLabel", background=CARD, foreground=FG, font=f)
-        self.style.configure("Muted.TLabel", background=BG, foreground=MUTED, font=("Segoe UI", 9))
-        self.style.configure("CardMuted.TLabel", background=CARD, foreground=MUTED, font=("Segoe UI", 9))
-        self.style.configure("H1.TLabel", background=BG, foreground=FG, font=("Segoe UI Semibold", 16))
-        self.style.configure("H2.TLabel", background=CARD, foreground=FG, font=("Segoe UI Semibold", 11))
-        self.style.configure("TButton", background=FIELD, foreground=FG, font=f, padding=(12, 7),
-                             borderwidth=0, focusthickness=0)
-        self.style.map("TButton",
-                       background=[("active", "#2c3444"), ("disabled", "#1e232c")],
-                       foreground=[("disabled", "#5c6473")])
-        self.style.configure("Accent.TButton", background=ACCENT, foreground="#ffffff",
-                             font=("Segoe UI Semibold", 10), padding=(16, 9))
-        self.style.map("Accent.TButton",
-                       background=[("active", ACCENT_HOVER), ("disabled", "#2b3a52")],
-                       foreground=[("disabled", "#7d8ca3")])
-        self.style.configure("TEntry", fieldbackground=FIELD, foreground=FG, insertcolor=FG,
-                             bordercolor=BORDER, lightcolor=FIELD, darkcolor=FIELD, padding=8)
-        self.style.configure("TCombobox", fieldbackground=FIELD, background=FIELD, foreground=FG,
-                             arrowcolor=FG, bordercolor=BORDER, padding=6)
-        self.style.map("TCombobox",
-                       fieldbackground=[("readonly", FIELD)],
-                       foreground=[("readonly", FG)])
-        self.style.configure("TCheckbutton", background=BG, foreground=FG, font=f)
-        self.style.map("TCheckbutton", background=[("active", BG)], foreground=[("active", FG)])
-        self.style.configure("TProgressbar", background=ACCENT, troughcolor=FIELD,
-                             bordercolor=FIELD, lightcolor=ACCENT, darkcolor=ACCENT, thickness=10)
+        small = ("Segoe UI", 9)
+
+        s.configure(".", background=BG, foreground=FG, font=f, borderwidth=0)
+        s.configure("TFrame", background=BG)
+        s.configure("Card.TFrame", background=CARD)
+        s.configure("TLabel", background=BG, foreground=FG, font=f)
+        s.configure("Card.TLabel", background=CARD, foreground=FG, font=f)
+        s.configure("Muted.TLabel", background=BG, foreground=MUTED, font=small)
+        s.configure("CardMuted.TLabel", background=CARD, foreground=MUTED, font=small)
+        s.configure("H1.TLabel", background=BG, foreground=FG, font=("Segoe UI Semibold", 18))
+        s.configure("H2.TLabel", background=CARD, foreground=FG, font=("Segoe UI Semibold", 11))
+        s.configure("Section.TLabel", background=BG, foreground=FG, font=("Segoe UI Semibold", 11))
+
+        # кнопки
+        s.configure("TButton", background=FIELD, foreground=FG, font=f, padding=(12, 7),
+                    borderwidth=0, focusthickness=0, relief="flat")
+        s.map("TButton",
+              background=[("disabled", "#1a2029"), ("pressed", "#323d4f"), ("active", FIELD_HOVER)],
+              foreground=[("disabled", "#5c687c"), ("active", FG)])
+        s.configure("Sm.TButton", background=FIELD, foreground=FG, font=small, padding=(10, 5),
+                    borderwidth=0, focusthickness=0, relief="flat")
+        s.map("Sm.TButton",
+              background=[("disabled", "#1a2029"), ("pressed", "#323d4f"), ("active", FIELD_HOVER)],
+              foreground=[("disabled", "#566275"), ("active", FG)])
+        s.configure("Accent.TButton", background=ACCENT, foreground="#ffffff",
+                    font=("Segoe UI Semibold", 10), padding=(18, 9), borderwidth=0,
+                    focusthickness=0, relief="flat")
+        s.map("Accent.TButton",
+              background=[("disabled", "#263650"), ("pressed", "#3d76dc"), ("active", ACCENT_HOVER)],
+              foreground=[("disabled", "#7089ad")])
+
+        # поля ввода
+        s.configure("TEntry", fieldbackground=FIELD, foreground=FG, insertcolor=FG,
+                    bordercolor=BORDER, lightcolor=FIELD, darkcolor=FIELD,
+                    padding=8, relief="flat")
+        s.map("TEntry", bordercolor=[("focus", ACCENT)])
+        s.configure("TCombobox", fieldbackground=FIELD, background=FIELD, foreground=FG,
+                    arrowcolor=MUTED, bordercolor=BORDER, lightcolor=FIELD, darkcolor=FIELD,
+                    padding=6, arrowsize=14)
+        s.map("TCombobox",
+              fieldbackground=[("readonly", FIELD), ("disabled", "#1a2029")],
+              foreground=[("readonly", FG), ("disabled", "#5c687c")],
+              background=[("active", FIELD_HOVER), ("disabled", "#1a2029")],
+              arrowcolor=[("disabled", "#4d5868"), ("active", FG)],
+              bordercolor=[("focus", ACCENT)])
+
+        # радиокнопки и чекбоксы — на тёмном фоне карточек и окна
+        # в clam-теме Tk 9 цвет индикатора задаётся indicatorbackground/indicatorforeground
+        for name, bgc in (("TCheckbutton", BG), ("Card.TCheckbutton", CARD)):
+            s.configure(name, background=bgc, foreground=FG, font=f, padding=2,
+                        indicatorbackground=FIELD, indicatorforeground=ACCENT,
+                        upperbordercolor=BORDER, lowerbordercolor=BORDER)
+            s.map(name,
+                  background=[("active", bgc)],
+                  foreground=[("active", FG)],
+                  indicatorbackground=[("selected", ACCENT), ("active", FIELD_HOVER),
+                                       ("disabled", "#1a2029")],
+                  indicatorforeground=[("selected", "#ffffff"), ("disabled", "#5c687c")],
+                  upperbordercolor=[("selected", ACCENT), ("active", "#43506a"),
+                                    ("disabled", "#232a36")],
+                  lowerbordercolor=[("selected", ACCENT), ("active", "#43506a"),
+                                    ("disabled", "#232a36")])
+        for name, bgc in (("TRadiobutton", BG), ("Card.TRadiobutton", CARD)):
+            s.configure(name, background=bgc, foreground=FG, font=f, padding=2,
+                        indicatorbackground=FIELD, indicatorforeground=ACCENT,
+                        upperbordercolor=BORDER, lowerbordercolor=BORDER)
+            s.map(name,
+                  background=[("active", bgc)],
+                  foreground=[("active", FG)],
+                  indicatorbackground=[("selected", ACCENT), ("active", FIELD_HOVER),
+                                       ("disabled", "#1a2029")],
+                  indicatorforeground=[("selected", "#ffffff"), ("disabled", "#5c687c")],
+                  upperbordercolor=[("selected", ACCENT), ("active", "#43506a"),
+                                    ("disabled", "#232a36")],
+                  lowerbordercolor=[("selected", ACCENT), ("active", "#43506a"),
+                                    ("disabled", "#232a36")])
+
+        # вкладки: активная — синяя с белым текстом, остальные — тёмные с серым
+        s.configure("TNotebook", background=BG, borderwidth=0, tabmargins=(0, 0, 0, 0))
+        s.configure("TNotebook.Tab", background=TAB_IDLE, foreground=MUTED,
+                    padding=(20, 10), font=("Segoe UI Semibold", 10),
+                    borderwidth=0, lightcolor=TAB_IDLE, darkcolor=TAB_IDLE, bordercolor=TAB_IDLE)
+        s.map("TNotebook.Tab",
+              background=[("selected", ACCENT), ("active", "#2a3342")],
+              foreground=[("selected", "#ffffff"), ("active", FG)],
+              lightcolor=[("selected", ACCENT)], darkcolor=[("selected", ACCENT)],
+              bordercolor=[("selected", ACCENT)])
+
+        # прогресс и таблица очереди
+        s.configure("TProgressbar", background=ACCENT, troughcolor=FIELD,
+                    bordercolor=FIELD, lightcolor=ACCENT, darkcolor=ACCENT, thickness=8)
+        s.configure("Treeview", background=CARD, fieldbackground=CARD, foreground=FG,
+                    rowheight=28, bordercolor=BORDER, borderwidth=0, font=("Segoe UI", 9))
+        s.map("Treeview",
+              background=[("selected", SELECT)],
+              foreground=[("selected", "#ffffff")])
+        s.configure("Treeview.Heading", background="#1b222d", foreground=MUTED,
+                    font=("Segoe UI Semibold", 9), padding=(8, 7), relief="flat",
+                    borderwidth=0, lightcolor="#1b222d", darkcolor="#1b222d")
+        s.map("Treeview.Heading", background=[("active", "#232b39")], foreground=[("active", FG)])
+
+        # скроллбары
+        s.configure("Vertical.TScrollbar", background=FIELD, troughcolor=BG, bordercolor=BG,
+                    arrowcolor=MUTED, lightcolor=FIELD, darkcolor=FIELD, gripcount=0,
+                    borderwidth=0)
+        s.map("Vertical.TScrollbar", background=[("active", "#36445c"), ("disabled", "#171c24")],
+              arrowcolor=[("disabled", "#3a4352")])
+        s.configure("Horizontal.TScrollbar", background=FIELD, troughcolor=BG, bordercolor=BG,
+                    arrowcolor=MUTED, lightcolor=FIELD, darkcolor=FIELD, gripcount=0,
+                    borderwidth=0)
+
+        # выпадающие списки combobox (классический Listbox внутри)
         self.option_add("*TCombobox*Listbox.background", FIELD)
         self.option_add("*TCombobox*Listbox.foreground", FG)
         self.option_add("*TCombobox*Listbox.selectBackground", ACCENT)
         self.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
         self.option_add("*TCombobox*Listbox.font", f)
+        self.option_add("*Menu.background", FIELD)
+        self.option_add("*Menu.foreground", FG)
+        self.option_add("*Menu.activeBackground", ACCENT)
+        self.option_add("*Menu.activeForeground", "#ffffff")
+
+    # ── карточка с тонкой рамкой ─────────────────────────────────────────────
+    def _card(self, parent):
+        outer = tk.Frame(parent, bg=CARD, highlightbackground=BORDER, highlightthickness=1, bd=0)
+        inner = ttk.Frame(outer, style="Card.TFrame", padding=(14, 12))
+        inner.pack(fill="both", expand=True)
+        return outer, inner
 
     def _build(self) -> None:
-        outer = ttk.Frame(self, padding=(18, 12, 18, 10))
+        outer = ttk.Frame(self, padding=(20, 14, 20, 10))
         outer.pack(fill="both", expand=True)
         outer.columnconfigure(0, weight=1)
         outer.rowconfigure(2, weight=1)
 
-        ttk.Label(outer, text="YouTube: скачать · вырезать · только звук",
-                  style="H1.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(outer, text="Нужная языковая дорожка (по умолчанию русский автодубляж), "
-                             "обрезка по времени, извлечение звука.",
-                  style="Muted.TLabel").grid(row=1, column=0, sticky="w", pady=(2, 10))
+        head = ttk.Frame(outer)
+        head.grid(row=0, column=0, sticky="ew")
+        head.columnconfigure(1, weight=1)
+        tk.Frame(head, bg=ACCENT, width=4, height=40).grid(row=0, column=0, rowspan=2, sticky="ns",
+                                                            padx=(0, 12))
+        ttk.Label(head, text="YT-RU-Helper", style="H1.TLabel").grid(row=0, column=1, sticky="w")
+        ttk.Label(head, text="YouTube: нужная языковая дорожка, только звук, обрезка и очередь "
+                             "загрузок",
+                  style="Muted.TLabel").grid(row=1, column=1, sticky="w", pady=(2, 0))
 
         self.nb = ttk.Notebook(outer)
-        self.nb.grid(row=2, column=0, sticky="nsew")
+        self.nb.grid(row=2, column=0, sticky="nsew", pady=(12, 0))
 
         self.tab_dl = ttk.Frame(self.nb, padding=(2, 12, 2, 2))
         self.tab_cut = ttk.Frame(self.nb, padding=(2, 12, 2, 2))
@@ -592,35 +883,288 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         self._build_download_tab(self.tab_dl)
         self._build_cut_tab(self.tab_cut)
 
-        # общий низ: управление процессом
-        low = ttk.Frame(outer)
-        low.grid(row=3, column=0, sticky="ew", pady=(10, 0))
-        low.columnconfigure(1, weight=1)
-        self.btn_stop = ttk.Button(low, text="Остановить", command=self.stop,
-                                   state="disabled", width=12)
-        self.btn_stop.grid(row=0, column=0)
-        self.lbl_status = ttk.Label(low, text="Готов к работе", style="Muted.TLabel")
-        self.lbl_status.grid(row=0, column=1, sticky="w", padx=(12, 8))
-        self.btn_open = ttk.Button(low, text="Открыть папку", command=self.open_folder)
-        self.btn_open.grid(row=0, column=2)
-
-        self.pb = ttk.Progressbar(outer, mode="determinate", maximum=1000)
-        self.pb.grid(row=4, column=0, sticky="ew", pady=(6, 4))
-
+        # лог
         logwrap = ttk.Frame(outer)
-        logwrap.grid(row=5, column=0, sticky="ew", pady=(6, 0))
+        logwrap.grid(row=3, column=0, sticky="ew", pady=(10, 0))
         logwrap.columnconfigure(0, weight=1)
-        self.log = tk.Text(logwrap, height=7, bg="#0f1115", fg="#c3ccdb", insertbackground=FG,
-                           relief="flat", wrap="word", font=("Consolas", 9), padx=10, pady=8)
+        self.log = tk.Text(logwrap, height=6, bg=LOGC, fg="#b9c4d6", insertbackground=FG,
+                           relief="flat", wrap="word", font=("Consolas", 9), padx=10, pady=8,
+                           highlightbackground=BORDER, highlightthickness=1, bd=0)
         self.log.grid(row=0, column=0, sticky="nsew")
         sb = ttk.Scrollbar(logwrap, command=self.log.yview)
-        sb.grid(row=0, column=1, sticky="ns")
+        sb.grid(row=0, column=1, sticky="ns", padx=(4, 0))
         self.log.configure(yscrollcommand=sb.set, state="disabled")
 
-        self.lbl_footer = ttk.Label(outer, text="", style="Muted.TLabel")
-        self.lbl_footer.grid(row=6, column=0, sticky="w", pady=(8, 0))
+        foot = ttk.Frame(outer)
+        foot.grid(row=4, column=0, sticky="ew", pady=(8, 0))
+        foot.columnconfigure(0, weight=1)
+        self.lbl_status = ttk.Label(foot, text="Готов к работе", style="Muted.TLabel")
+        self.lbl_status.grid(row=0, column=0, sticky="w")
+        self.btn_upd_yt = ttk.Button(foot, text="⟳ yt-dlp", style="Sm.TButton",
+                                     command=self.manual_update_ytdlp)
+        self.btn_upd_yt.grid(row=0, column=1, sticky="e", padx=(0, 6))
+        self.btn_ffmpeg = ttk.Button(foot, text="Установить ffmpeg", style="Sm.TButton",
+                                     command=self.manual_install_ffmpeg)
+        self.btn_ffmpeg.grid(row=0, column=2, sticky="e", padx=(0, 10))
+        if self.ffmpeg_path:
+            self.btn_ffmpeg.configure(text="ffmpeg есть", state="disabled")
+        self.lbl_footer = ttk.Label(foot, text="", style="Muted.TLabel")
+        self.lbl_footer.grid(row=0, column=3, sticky="e")
 
     # ── вкладка «скачать» ────────────────────────────────────────────────────
+    def _build_download_tab(self, t: ttk.Frame) -> None:
+        t.columnconfigure(0, weight=1)
+        t.rowconfigure(6, weight=1)
+
+        # ссылка
+        row = ttk.Frame(t)
+        row.grid(row=0, column=0, sticky="ew")
+        row.columnconfigure(0, weight=1)
+        self.url_var = tk.StringVar()
+        self.entry = ttk.Entry(row, textvariable=self.url_var, font=("Segoe UI", 11))
+        self.entry.grid(row=0, column=0, sticky="ew", ipady=2)
+        self.entry.bind("<Return>", lambda _e: self.start_analyze())
+        self.entry.bind("<<Paste>>", lambda _e: self._after_url_paste())
+        self._bind_editing(self.entry, then=self._after_url_paste)
+        ttk.Button(row, text="Вставить", command=lambda: self._paste_into(
+            self.entry, self._after_url_paste)).grid(row=0, column=1, padx=(8, 0))
+        self.btn_check = ttk.Button(row, text="Проверить", command=self.start_analyze)
+        self.btn_check.grid(row=0, column=2, padx=(6, 0))
+
+        # карточка видео
+        card_outer, card = self._card(t)
+        card_outer.grid(row=1, column=0, sticky="ew", pady=(10, 0))
+        card.columnconfigure(0, weight=1)
+        self.lbl_title = ttk.Label(card, text="Ссылка ещё не проверена",
+                                   style="H2.TLabel", wraplength=840, justify="left")
+        self.lbl_title.grid(row=0, column=0, sticky="w")
+        self.lbl_meta = ttk.Label(card, text="Вставьте ссылку на YouTube — анализ запустится сам",
+                                  style="CardMuted.TLabel")
+        self.lbl_meta.grid(row=1, column=0, sticky="w", pady=(4, 0))
+        self.lbl_lang = ttk.Label(card, text="", style="CardMuted.TLabel")
+        self.lbl_lang.grid(row=2, column=0, sticky="w", pady=(4, 0))
+
+        # параметры
+        opt_outer, opts = self._card(t)
+        opt_outer.grid(row=2, column=0, sticky="ew", pady=(10, 0))
+        opts.columnconfigure(1, weight=3)
+        opts.columnconfigure(3, weight=2)
+
+        def lab(text, r, c, parent=opts, pady=6):
+            ttk.Label(parent, text=text, style="CardMuted.TLabel").grid(
+                row=r, column=c, sticky="w", padx=(0, 10), pady=pady)
+
+        self.video_var = tk.StringVar()
+        self.audio_var = tk.StringVar()
+        self.container_var = tk.StringVar(value="mp4")
+        self.folder_var = tk.StringVar(value=self.cfg.get("folder", DEFAULT_FOLDER))
+        self.cookies_var = tk.StringVar(value=self.cfg.get("cookies", "нет"))
+        self.mode_var = tk.StringVar(value=self.cfg.get("mode", "av"))
+        self.trim_start_var = tk.StringVar(value="")
+        self.trim_end_var = tk.StringVar(value="")
+        self.trim_precise_var = tk.BooleanVar(value=False)
+
+        lab("Что сохранить", 0, 0)
+        modes = ttk.Frame(opts, style="Card.TFrame")
+        modes.grid(row=0, column=1, columnspan=3, sticky="w", pady=4)
+        ttk.Radiobutton(modes, text="Видео + звук", value="av", variable=self.mode_var,
+                        style="Card.TRadiobutton", command=self.on_mode_change).grid(
+            row=0, column=0, padx=(0, 22))
+        ttk.Radiobutton(modes, text="Только звук (без видео)", value="audio",
+                        variable=self.mode_var, style="Card.TRadiobutton",
+                        command=self.on_mode_change).grid(row=0, column=1)
+
+        lab("Качество видео", 1, 0)
+        self.cb_video = ttk.Combobox(opts, textvariable=self.video_var, state="readonly")
+        self.cb_video.grid(row=1, column=1, sticky="ew", pady=6, padx=(0, 16))
+        self.cb_video.bind("<<ComboboxSelected>>", self.on_video_selected)
+
+        lab("Формат", 1, 2)
+        self.cb_container = ttk.Combobox(opts, textvariable=self.container_var, state="readonly",
+                                         values=["mp4", "mkv"], width=9)
+        self.cb_container.grid(row=1, column=3, sticky="w", pady=6)
+
+        lab("Язык звука", 2, 0)
+        self.cb_audio = ttk.Combobox(opts, textvariable=self.audio_var, state="readonly")
+        self.cb_audio.grid(row=2, column=1, sticky="ew", pady=6, padx=(0, 16))
+
+        lab("Cookies", 2, 2)
+        self.cb_cookies = ttk.Combobox(opts, textvariable=self.cookies_var, state="readonly",
+                                       values=["нет", "chrome", "edge", "firefox", "opera",
+                                               "brave", "chromium", "yandex"], width=9)
+        self.cb_cookies.grid(row=2, column=3, sticky="w", pady=6)
+
+        lab("Обрезка", 3, 0)
+        tr = ttk.Frame(opts, style="Card.TFrame")
+        tr.grid(row=3, column=1, columnspan=3, sticky="w", pady=6)
+        ttk.Label(tr, text="с", style="CardMuted.TLabel").grid(row=0, column=0, padx=(0, 4))
+        e1 = ttk.Entry(tr, textvariable=self.trim_start_var, width=10)
+        e1.grid(row=0, column=1)
+        ttk.Label(tr, text="по", style="CardMuted.TLabel").grid(row=0, column=2, padx=(10, 4))
+        e2 = ttk.Entry(tr, textvariable=self.trim_end_var, width=10)
+        e2.grid(row=0, column=3)
+        ttk.Checkbutton(tr, text="точная (перекодировать концы)", variable=self.trim_precise_var,
+                        style="Card.TCheckbutton").grid(row=0, column=4, padx=(16, 0))
+        ttk.Label(tr, text="пусто = без обрезки · 90, 1:30, 1:02:03", style="CardMuted.TLabel").grid(
+            row=0, column=5, padx=(14, 0))
+
+        lab("Папка", 4, 0)
+        folder_row = ttk.Frame(opts, style="Card.TFrame")
+        folder_row.grid(row=4, column=1, columnspan=3, sticky="ew", pady=6)
+        folder_row.columnconfigure(0, weight=1)
+        ttk.Entry(folder_row, textvariable=self.folder_var).grid(row=0, column=0, sticky="ew")
+        ttk.Button(folder_row, text="Обзор", command=self.pick_folder).grid(
+            row=0, column=1, padx=(8, 0))
+
+        # действие
+        actions = ttk.Frame(t)
+        actions.grid(row=3, column=0, sticky="ew", pady=(12, 0))
+        actions.columnconfigure(1, weight=1)
+        self.btn_dl = ttk.Button(actions, text="Скачать  →  в очередь", style="Accent.TButton",
+                                 command=self.start_download, state="disabled")
+        self.btn_dl.grid(row=0, column=0)
+        self.lbl_hint_dl = ttk.Label(
+            actions, text="После добавления поле очистится — можно сразу вставлять следующую ссылку",
+            style="Muted.TLabel")
+        self.lbl_hint_dl.grid(row=0, column=1, sticky="w", padx=(12, 0))
+
+        # очередь
+        qhead = ttk.Frame(t)
+        qhead.grid(row=4, column=0, sticky="ew", pady=(16, 6))
+        qhead.columnconfigure(3, weight=1)
+        ttk.Label(qhead, text="Очередь загрузок", style="Section.TLabel").grid(
+            row=0, column=0, sticky="w")
+        ttk.Label(qhead, text="Одновременно:", style="Muted.TLabel").grid(
+            row=0, column=1, sticky="e", padx=(14, 6))
+        self.cb_parallel = ttk.Combobox(qhead, textvariable=self.parallel_var, state="readonly",
+                                        values=["1", "2", "3", "4", "6"], width=3)
+        self.cb_parallel.grid(row=0, column=2, sticky="w")
+        self.cb_parallel.bind("<<ComboboxSelected>>", self.on_parallel_changed)
+
+        qbtns = ttk.Frame(qhead)
+        qbtns.grid(row=0, column=4, sticky="e")
+        for text, cmd in (("Остановить", self.stop_selected), ("Повторить", self.retry_selected),
+                          ("Убрать", self.remove_selected), ("Очистить", self.clear_finished),
+                          ("Открыть папку", self.open_folder)):
+            ttk.Button(qbtns, text=text, style="Sm.TButton", command=cmd).pack(
+                side="left", padx=(6, 0))
+
+        treewrap = ttk.Frame(t)
+        treewrap.grid(row=5, column=0, sticky="nsew")
+        t.grid_rowconfigure(5, weight=1)
+        treewrap.columnconfigure(0, weight=1)
+        treewrap.rowconfigure(0, weight=1)
+        cols = ("num", "title", "what", "progress", "status")
+        self.tree = ttk.Treeview(treewrap, columns=cols, show="headings", selectmode="extended",
+                                 height=7)
+        for col, text, width, stretch, anchor in (
+                ("num", "#", 34, False, "center"),
+                ("title", "Название", 280, True, "w"),
+                ("what", "Формат", 180, False, "w"),
+                ("progress", "Прогресс", 116, False, "w"),
+                ("status", "Статус", 300, True, "w")):
+            self.tree.heading(col, text=text, anchor=anchor)
+            self.tree.column(col, width=width, minwidth=min(width, 240), stretch=stretch, anchor=anchor)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        tsb = ttk.Scrollbar(treewrap, command=self.tree.yview)
+        tsb.grid(row=0, column=1, sticky="ns", padx=(4, 0))
+        self.tree.configure(yscrollcommand=tsb.set)
+        self.tree.tag_configure("queued", foreground=MUTED)
+        self.tree.tag_configure("running", foreground=FG)
+        self.tree.tag_configure("done", foreground=GOOD)
+        self.tree.tag_configure("error", foreground=BAD)
+        self.tree.tag_configure("stopped", foreground=WARN)
+        self.tree.bind("<Double-1>", self._on_tree_double)
+        self.tree.bind("<Button-3>", self._on_tree_menu)
+        self._tree_menu = tk.Menu(self, tearoff=0, bg=FIELD, fg=FG, activebackground=ACCENT,
+                                  activeforeground="#ffffff", bd=0, relief="flat")
+        self._tree_menu.add_command(label="Остановить", command=self.stop_selected)
+        self._tree_menu.add_command(label="Повторить", command=self.retry_selected)
+        self._tree_menu.add_command(label="Убрать из очереди", command=self.remove_selected)
+        self._tree_menu.add_separator()
+        self._tree_menu.add_command(label="Открыть файл", command=self.open_selected_file)
+        self._tree_menu.add_command(label="Открыть папку", command=self.open_folder)
+
+        self.lbl_queue_info = ttk.Label(t, text="Очередь пуста", style="Muted.TLabel")
+        self.lbl_queue_info.grid(row=6, column=0, sticky="w", pady=(6, 0))
+        self._build_tree_scroll_cleanup = None
+        self.on_mode_change()
+
+    # ── вкладка «вырезать из файла» ──────────────────────────────────────────
+    def _build_cut_tab(self, t: ttk.Frame) -> None:
+        t.columnconfigure(0, weight=1)
+
+        src = ttk.Frame(t)
+        src.grid(row=0, column=0, sticky="ew")
+        src.columnconfigure(0, weight=1)
+        self.file_var = tk.StringVar()
+        self.entry_file = ttk.Entry(src, textvariable=self.file_var, font=("Segoe UI", 10))
+        self.entry_file.grid(row=0, column=0, sticky="ew", ipady=2)
+        self.entry_file.bind("<Return>", self.on_file_selected)
+        self.entry_file.bind("<FocusOut>", self.on_file_selected)
+        self._bind_editing(self.entry_file)
+        ttk.Button(src, text="Вставить", command=lambda: self._paste_into(
+            self.entry_file, self.on_file_selected)).grid(row=0, column=1, padx=(8, 0))
+        ttk.Button(src, text="Выбрать файл", command=self.pick_file).grid(
+            row=0, column=2, padx=(6, 0))
+
+        self.lbl_file = ttk.Label(t, text="Видео или аудиофайл на диске — mp4, mkv, webm, m4a, mp3…",
+                                  style="Muted.TLabel")
+        self.lbl_file.grid(row=1, column=0, sticky="w", pady=(8, 0))
+
+        cut_outer, cut = self._card(t)
+        cut_outer.grid(row=2, column=0, sticky="ew", pady=(10, 0))
+        cut.columnconfigure(3, weight=1)
+
+        ttk.Label(cut, text="С", style="CardMuted.TLabel").grid(row=0, column=0, sticky="w",
+                                                                padx=(0, 8))
+        self.cut_start_var = tk.StringVar()
+        ttk.Entry(cut, textvariable=self.cut_start_var, width=12).grid(row=0, column=1, sticky="w")
+        ttk.Label(cut, text="По", style="CardMuted.TLabel").grid(row=0, column=2, sticky="w",
+                                                                 padx=(18, 8))
+        self.cut_end_var = tk.StringVar()
+        ttk.Entry(cut, textvariable=self.cut_end_var, width=12).grid(row=0, column=3, sticky="w")
+        ttk.Label(cut, text="пусто = до конца · 90, 1:30, 1:02:03", style="CardMuted.TLabel").grid(
+            row=0, column=4, sticky="w", padx=(14, 0))
+
+        ttk.Label(cut, text="Сохранить", style="CardMuted.TLabel").grid(
+            row=1, column=0, sticky="w", pady=(14, 0), padx=(0, 8))
+        self.cut_what_var = tk.StringVar(value="av")
+        self.cb_cut_what = ttk.Combobox(
+            cut, textvariable=self.cut_what_var, state="readonly",
+            values=["Видео + звук (как есть)", "Только звук → M4A", "Только звук → MP3",
+                    "Только видео (без звука)"])
+        self.cb_cut_what.current(0)
+        self.cb_cut_what.grid(row=1, column=1, columnspan=3, sticky="ew", pady=(14, 0))
+
+        self.cut_precise_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(cut, text="Точная резка (перекодировать — медленнее, но кадр в кадр)",
+                        variable=self.cut_precise_var, style="Card.TCheckbutton").grid(
+            row=2, column=0, columnspan=5, sticky="w", pady=(14, 0))
+        ttk.Label(cut, text="Без перекодирования резка идёт по ключевым кадрам: быстро, "
+                            "но начало может сместиться на 1–3 секунды.",
+                  style="CardMuted.TLabel", wraplength=780).grid(
+            row=3, column=0, columnspan=5, sticky="w", pady=(8, 0))
+
+        actions = ttk.Frame(t)
+        actions.grid(row=3, column=0, sticky="ew", pady=(14, 0))
+        actions.columnconfigure(2, weight=1)
+        self.btn_cut = ttk.Button(actions, text="Вырезать", style="Accent.TButton",
+                                  command=self.start_cut)
+        self.btn_cut.grid(row=0, column=0)
+        self.btn_cut_stop = ttk.Button(actions, text="Остановить", command=self.stop_cut,
+                                       state="disabled")
+        self.btn_cut_stop.grid(row=0, column=1, padx=(8, 0))
+        self.lbl_hint_cut = ttk.Label(actions, text="", style="Muted.TLabel")
+        self.lbl_hint_cut.grid(row=0, column=2, sticky="w", padx=(12, 0))
+
+        self.cut_pb = ttk.Progressbar(t, mode="determinate", maximum=1000)
+        self.cut_pb.grid(row=4, column=0, sticky="ew", pady=(16, 6))
+        self.lbl_cut_status = ttk.Label(t, text="Фрагмент сохранится рядом с исходным файлом, "
+                                               "с суффиксом «(фрагмент)».",
+                                        style="Muted.TLabel")
+        self.lbl_cut_status.grid(row=5, column=0, sticky="w")
+
     # ── ввод: в Tk 9 у ttk.Entry нет Ctrl+V/C/X/A и меню по правой кнопке ──────
     def _paste_into(self, widget, then=None) -> str:
         """Вставляет текст из буфера в позицию курсора."""
@@ -656,7 +1200,8 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         """Горячие клавиши ввода, не зависящие от раскладки (RU/EN/...)."""
         widget.bind("<Control-KeyPress>", lambda e, w=widget: self._on_ctrl(e, w, then))
         widget.bind("<Shift-Insert>", lambda _e, w=widget: self._paste_into(w, then))
-        widget.bind("<Control-Insert>", lambda _e, w=widget: (w.event_generate("<<Copy>>"), "break")[1])
+        widget.bind("<Control-Insert>",
+                    lambda _e, w=widget: (w.event_generate("<<Copy>>"), "break")[1])
         widget.bind("<Home>", lambda _e, w=widget: self._cursor_to(w, 0))
         widget.bind("<End>", lambda _e, w=widget: self._cursor_to(w, "end"))
 
@@ -714,184 +1259,10 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
             return "break"
         return None
 
-    def _build_download_tab(self, t: ttk.Frame) -> None:
-        t.columnconfigure(0, weight=1)
-
-        row = ttk.Frame(t)
-        row.grid(row=0, column=0, sticky="ew")
-        row.columnconfigure(0, weight=1)
-        self.url_var = tk.StringVar()
-        self.entry = ttk.Entry(row, textvariable=self.url_var, font=("Segoe UI", 11))
-        self.entry.grid(row=0, column=0, sticky="ew")
-        self.entry.bind("<Return>", lambda _e: self.start_analyze())
-        self.entry.bind("<<Paste>>", lambda _e: self._after_url_paste())
-        self._bind_editing(self.entry, then=self._after_url_paste)
-        ttk.Button(row, text="Вставить", command=lambda: self._paste_into(
-            self.entry, self._after_url_paste)).grid(row=0, column=1, padx=(8, 0))
-        self.btn_check = ttk.Button(row, text="Проверить", command=self.start_analyze)
-        self.btn_check.grid(row=0, column=2, padx=(6, 0))
-
-        card = ttk.Frame(t, style="Card.TFrame", padding=14)
-        card.grid(row=1, column=0, sticky="ew", pady=(10, 0))
-        card.columnconfigure(0, weight=1)
-        self.lbl_title = ttk.Label(card, text="Ссылка ещё не проверена",
-                                   style="H2.TLabel", wraplength=800, justify="left")
-        self.lbl_title.grid(row=0, column=0, sticky="w")
-        self.lbl_meta = ttk.Label(card, text="—", style="CardMuted.TLabel")
-        self.lbl_meta.grid(row=1, column=0, sticky="w", pady=(4, 0))
-        self.lbl_lang = ttk.Label(card, text="", style="CardMuted.TLabel")
-        self.lbl_lang.grid(row=2, column=0, sticky="w", pady=(4, 0))
-
-        opts = ttk.Frame(t, style="Card.TFrame", padding=14)
-        opts.grid(row=2, column=0, sticky="ew", pady=(10, 0))
-        opts.columnconfigure(1, weight=1)
-        opts.columnconfigure(3, weight=1)
-
-        def lab(text, r, c):
-            ttk.Label(opts, text=text, style="CardMuted.TLabel").grid(
-                row=r, column=c, sticky="w", padx=(0, 10), pady=6)
-
-        self.video_var = tk.StringVar()
-        self.audio_var = tk.StringVar()
-        self.container_var = tk.StringVar(value="mp4")
-        self.folder_var = tk.StringVar(value=self.cfg.get("folder", DEFAULT_FOLDER))
-        self.cookies_var = tk.StringVar(value=self.cfg.get("cookies", "нет"))
-        self.mode_var = tk.StringVar(value=self.cfg.get("mode", "av"))
-
-        lab("Что сохранить", 0, 0)
-        modes = ttk.Frame(opts, style="Card.TFrame")
-        modes.grid(row=0, column=1, columnspan=3, sticky="w", pady=6)
-        ttk.Radiobutton(modes, text="Видео + звук", value="av", variable=self.mode_var,
-                        command=self.on_mode_change).grid(row=0, column=0, padx=(0, 18))
-        ttk.Radiobutton(modes, text="Только звук (без видео)", value="audio",
-                        variable=self.mode_var, command=self.on_mode_change).grid(row=0, column=1)
-
-        lab("Качество видео", 1, 0)
-        self.cb_video = ttk.Combobox(opts, textvariable=self.video_var, state="readonly")
-        self.cb_video.grid(row=1, column=1, sticky="ew", pady=6)
-        self.cb_video.bind("<<ComboboxSelected>>", self.on_video_selected)
-
-        lab("Формат", 1, 2)
-        self.cb_container = ttk.Combobox(opts, textvariable=self.container_var, state="readonly",
-                                         values=["mp4", "mkv"], width=10)
-        self.cb_container.grid(row=1, column=3, sticky="ew", padx=(0, 8), pady=6)
-
-        lab("Язык звука", 2, 0)
-        self.cb_audio = ttk.Combobox(opts, textvariable=self.audio_var, state="readonly")
-        self.cb_audio.grid(row=2, column=1, sticky="ew", pady=6)
-
-        lab("Cookies", 2, 2)
-        self.cb_cookies = ttk.Combobox(opts, textvariable=self.cookies_var, state="readonly",
-                                       values=["нет", "chrome", "edge", "firefox", "opera",
-                                               "brave", "chromium", "yandex"], width=10)
-        self.cb_cookies.grid(row=2, column=3, sticky="ew", padx=(0, 8), pady=6)
-
-        lab("Папка", 3, 0)
-        folder_row = ttk.Frame(opts, style="Card.TFrame")
-        folder_row.grid(row=3, column=1, columnspan=3, sticky="ew", pady=6)
-        folder_row.columnconfigure(0, weight=1)
-        ttk.Entry(folder_row, textvariable=self.folder_var).grid(row=0, column=0, sticky="ew")
-        ttk.Button(folder_row, text="Обзор", command=self.pick_folder).grid(row=0, column=1, padx=(8, 0))
-
-        # обрезка при скачивании
-        trim = ttk.Frame(t, style="Card.TFrame", padding=14)
-        trim.grid(row=3, column=0, sticky="ew", pady=(10, 0))
-        trim.columnconfigure(4, weight=1)
-        ttk.Label(trim, text="Обрезка по времени", style="H2.TLabel").grid(
-            row=0, column=0, sticky="w", padx=(0, 12))
-        self.trim_start_var = tk.StringVar(value="")
-        self.trim_end_var = tk.StringVar(value="")
-        self.trim_precise_var = tk.BooleanVar(value=False)
-
-        ttk.Label(trim, text="с", style="CardMuted.TLabel").grid(row=0, column=1, padx=(0, 4))
-        e1 = ttk.Entry(trim, textvariable=self.trim_start_var, width=11)
-        e1.grid(row=0, column=2)
-        ttk.Label(trim, text="по", style="CardMuted.TLabel").grid(row=0, column=3, padx=(10, 4))
-        e2 = ttk.Entry(trim, textvariable=self.trim_end_var, width=11)
-        e2.grid(row=0, column=4, sticky="w")
-        ttk.Checkbutton(trim, text="точная (перекодировать концы)",
-                        variable=self.trim_precise_var).grid(row=0, column=5, padx=(14, 0))
-        ttk.Label(trim, text="пусто = без обрезки · можно 90, 1:30, 1:02:03",
-                  style="CardMuted.TLabel").grid(row=1, column=0, columnspan=6, sticky="w",
-                                                 pady=(8, 0))
-
-        actions = ttk.Frame(t)
-        actions.grid(row=4, column=0, sticky="ew", pady=(12, 0))
-        actions.columnconfigure(1, weight=1)
-        self.btn_dl = ttk.Button(actions, text="Скачать", style="Accent.TButton",
-                                 command=self.start_download, state="disabled")
-        self.btn_dl.grid(row=0, column=0)
-        self.lbl_hint_dl = ttk.Label(actions, text="", style="Muted.TLabel")
-        self.lbl_hint_dl.grid(row=0, column=1, sticky="w", padx=(12, 0))
-        self.on_mode_change()
-
-    # ── вкладка «вырезать из файла» ──────────────────────────────────────────
-    def _build_cut_tab(self, t: ttk.Frame) -> None:
-        t.columnconfigure(0, weight=1)
-
-        src = ttk.Frame(t)
-        src.grid(row=0, column=0, sticky="ew")
-        src.columnconfigure(0, weight=1)
-        self.file_var = tk.StringVar()
-        self.entry_file = ttk.Entry(src, textvariable=self.file_var, font=("Segoe UI", 10))
-        self.entry_file.grid(row=0, column=0, sticky="ew")
-        self.entry_file.bind("<Return>", self.on_file_selected)
-        self.entry_file.bind("<FocusOut>", self.on_file_selected)
-        self._bind_editing(self.entry_file)
-        ttk.Button(src, text="Вставить", command=lambda: self._paste_into(
-            self.entry_file, self.on_file_selected)).grid(row=0, column=1, padx=(8, 0))
-        ttk.Button(src, text="Выбрать файл", command=self.pick_file).grid(row=0, column=2, padx=(6, 0))
-
-        self.lbl_file = ttk.Label(t, text="Видео или аудиофайл на диске — mp4, mkv, webm, m4a, mp3…",
-                                  style="Muted.TLabel")
-        self.lbl_file.grid(row=1, column=0, sticky="w", pady=(6, 0))
-
-        cut = ttk.Frame(t, style="Card.TFrame", padding=14)
-        cut.grid(row=2, column=0, sticky="ew", pady=(10, 0))
-        cut.columnconfigure(1, weight=1)
-
-        ttk.Label(cut, text="С", style="CardMuted.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 8))
-        self.cut_start_var = tk.StringVar()
-        ttk.Entry(cut, textvariable=self.cut_start_var, width=12).grid(row=0, column=1, sticky="w")
-        ttk.Label(cut, text="По", style="CardMuted.TLabel").grid(row=0, column=2, sticky="w", padx=(14, 8))
-        self.cut_end_var = tk.StringVar()
-        ttk.Entry(cut, textvariable=self.cut_end_var, width=12).grid(row=0, column=3, sticky="w")
-        ttk.Label(cut, text="пусто = до конца", style="CardMuted.TLabel").grid(
-            row=0, column=4, sticky="w", padx=(10, 0))
-
-        ttk.Label(cut, text="Сохранить", style="CardMuted.TLabel").grid(row=1, column=0, sticky="w",
-                                                                       pady=(12, 0), padx=(0, 8))
-        self.cut_what_var = tk.StringVar(value="av")
-        self.cb_cut_what = ttk.Combobox(
-            cut, textvariable=self.cut_what_var, state="readonly",
-            values=["Видео + звук (как есть)", "Только звук → M4A", "Только звук → MP3",
-                    "Только видео (без звука)"])
-        self.cb_cut_what.current(0)
-        self.cb_cut_what.grid(row=1, column=1, columnspan=3, sticky="ew", pady=(12, 0))
-
-        self.cut_precise_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(cut, text="Точная резка (перекодировать — медленнее, но кадр в кадр)",
-                        variable=self.cut_precise_var).grid(row=2, column=0, columnspan=5,
-                                                           sticky="w", pady=(12, 0))
-        ttk.Label(cut, text="Без перекодирования резка идёт по ключевым кадрам: быстро, "
-                            "но начало может сместиться на 1–3 секунды.",
-                  style="CardMuted.TLabel", wraplength=760).grid(row=3, column=0, columnspan=5,
-                                                                sticky="w", pady=(8, 0))
-
-        actions = ttk.Frame(t)
-        actions.grid(row=3, column=0, sticky="ew", pady=(12, 0))
-        actions.columnconfigure(1, weight=1)
-        self.btn_cut = ttk.Button(actions, text="Вырезать", style="Accent.TButton",
-                                  command=self.start_cut, state="disabled")
-        self.btn_cut.grid(row=0, column=0)
-        self.lbl_hint_cut = ttk.Label(actions, text="", style="Muted.TLabel")
-        self.lbl_hint_cut.grid(row=0, column=1, sticky="w", padx=(12, 0))
-
     # ── лог / статус ─────────────────────────────────────────────────────────
     def write_log(self, text: str) -> None:
         self.log.configure(state="normal")
         self.log.insert("end", text.rstrip() + "\n")
-        # ограничиваем историю
         if int(self.log.index("end-1c").split(".")[0]) > 800:
             self.log.delete("1.0", "300.0")
         self.log.see("end")
@@ -901,82 +1272,177 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         self.lbl_status.configure(text=text, foreground=color)
 
     # ── запуск ───────────────────────────────────────────────────────────────
+    def _footer_text(self) -> str:
+        try:
+            ver = ytdlp_version()
+        except Exception:  # noqa: BLE001
+            ver = "—"
+        ff = "нет — установится сам" if not self.ffmpeg_path else self.ffmpeg_path
+        return f"yt-dlp {ver}   ·   ffmpeg: {ff}"
+
     def _boot(self) -> None:
         ok = ensure_ytdlp(lambda m: self.q.put(("log", m)))
-        ver = ytdlp_version() if ok else "—"
-        ff = "нет (нужен для склейки!)" if not self.ffmpeg_path else self.ffmpeg_path
-        self.q.put(("footer", f"yt-dlp {ver}   ·   ffmpeg: {ff}"))
         if not ok:
-            self.q.put(("log", "YT-DLP НЕ НАЙДЕН — положите yt-dlp.exe в папку bin рядом со скриптом."))
+            self.q.put(("log", "YT-DLP НЕ НАЙДЕН — положите yt-dlp.exe в папку bin рядом с программой."))
+        self.q.put(("footer", self._footer_text()))
+        # автообновление yt-dlp — не чаще раза в сутки
+        if ok:
+            try:
+                last = float(self.cfg.get("ytdlp_checked") or 0)
+            except (TypeError, ValueError):
+                last = 0.0
+            if time.time() - last > 24 * 3600:
+                changed, msg = update_ytdlp()
+                self.cfg["ytdlp_checked"] = time.time()
+                save_config(self.cfg)
+                self.q.put(("ytdlp_result", changed, msg, True))
+        # автоустановка ffmpeg, если его нет
         if not self.ffmpeg_path:
-            self.q.put(("log", "FFMPEG НЕ НАЙДЕН — без него не склеить видео и звук. "
-                               "Поставьте: choco install ffmpeg (или положите ffmpeg.exe в bin)."))
+            self.q.put(("log", "FFMPEG НЕ НАЙДЕН — скачиваю автоматически (один раз)…"))
+            self.q.put(("status", "Устанавливаю ffmpeg…", ACCENT))
+            ff, ffdir = install_ffmpeg(lambda m: self.q.put(("log", m)))
+            self.q.put(("ffmpeg_installed", ff, ffdir))
+            self.q.put(("footer", self._footer_text()))
+        else:
+            self.q.put(("footer", self._footer_text()))
+
+    def manual_update_ytdlp(self) -> None:
+        if self._updating_ytdlp:
+            return
+        if not YTDLP.is_file():
+            self.status("yt-dlp ещё не скачан", WARN)
+            return
+        self._updating_ytdlp = True
+        self.btn_upd_yt.configure(state="disabled", text="Проверяю…")
+        self.write_log("— проверяю обновление yt-dlp…")
+
+        def work():
+            changed, msg = update_ytdlp()
+            self.q.put(("ytdlp_result", changed, msg, False))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def manual_install_ffmpeg(self) -> None:
+        if self.ffmpeg_path:
+            self.status("ffmpeg уже установлен: " + self.ffmpeg_path, GOOD)
+            return
+        if self._installing_ffmpeg:
+            return
+        self._installing_ffmpeg = True
+        self.btn_ffmpeg.configure(state="disabled", text="Скачиваю…")
+        self.write_log("— скачиваю ffmpeg…")
+        self.status("Устанавливаю ffmpeg…", ACCENT)
+        threading.Thread(target=self._install_ffmpeg_worker, daemon=True).start()
+
+    def _install_ffmpeg_worker(self) -> None:
+        ff, ffdir = install_ffmpeg(lambda m: self.q.put(("log", m)))
+        self._installing_ffmpeg = False
+        self.q.put(("ffmpeg_installed", ff, ffdir))
 
     def _poll(self) -> None:
         try:
             while True:
-                kind, *payload = self.q.get_nowait()
+                ev = self.q.get_nowait()
+                kind = ev[0]
                 if kind == "log":
-                    self.write_log(payload[0])
+                    self.write_log(ev[1])
                 elif kind == "footer":
-                    self.lbl_footer.configure(text=payload[0])
+                    self.lbl_footer.configure(text=ev[1])
                 elif kind == "status":
-                    self.status(payload[0], payload[1] if len(payload) > 1 else MUTED)
-                elif kind == "prog":
-                    pct, text = payload[0], payload[1]
-                    self.pb["value"] = max(0, min(1000, pct * 10))
-                    self.status(text, ACCENT)
+                    self.status(ev[1], ev[2] if len(ev) > 2 else MUTED)
                 elif kind == "analyzed":
-                    self.on_analyzed(payload[0])
-                elif kind == "error":
-                    self.busy = False
-                    self.set_busy(False)
-                    if self._stopping:
-                        self.write_log(payload[0])
-                        self.status("Остановлено", WARN)
+                    self.on_analyzed(ev[1])
+                elif kind == "analyze_error":
+                    self.analyzing = False
+                    self.info = None
+                    self._update_analysis_ui()
+                    self.lbl_title.configure(text="Не удалось прочитать видео")
+                    self.lbl_meta.configure(text="Подробности в логе ниже")
+                    self.lbl_lang.configure(text="")
+                    self.status("Ошибка", BAD)
+                    self.write_log(ev[1])
+                    messagebox.showerror(APP_NAME, ev[1][:1500])
+                elif kind == "task":
+                    self._apply_task_patch(ev[1], ev[2])
+                elif kind == "cut_prog":
+                    self.cut_pb["value"] = max(0, min(1000, ev[1] * 10))
+                    self.lbl_cut_status.configure(text=ev[2], foreground=ACCENT)
+                elif kind == "cut_done":
+                    self._on_cut_done(ev[1])
+                elif kind == "cut_error":
+                    self._on_cut_error(ev[1])
+                elif kind == "ytdlp_result":
+                    changed, msg, auto = ev[1], ev[2], ev[3]
+                    self._updating_ytdlp = False
+                    self.btn_upd_yt.configure(state="normal", text="⟳ yt-dlp")
+                    if changed:
+                        self.write_log("⟳ " + msg)
+                        self.status("yt-dlp обновлён", GOOD)
+                    elif not auto and msg:
+                        self.write_log("yt-dlp: " + msg)
+                        self.status("yt-dlp: обновление не удалось", WARN)
+                    elif not auto:
+                        self.write_log("yt-dlp уже последней версии")
+                        self.status("yt-dlp уже последней версии", GOOD)
+                    self.lbl_footer.configure(text=self._footer_text())
+                elif kind == "ffmpeg_installed":
+                    ff, ffdir = ev[1], ev[2]
+                    self._installing_ffmpeg = False
+                    if ff:
+                        self.ffmpeg_path, self.ffmpeg_dir = ff, ffdir
+                        self.btn_ffmpeg.configure(text="ffmpeg есть", state="disabled")
+                        self.status("ffmpeg установлен — можно скачивать", GOOD)
                     else:
-                        self.status("Ошибка", BAD)
-                        self.write_log(payload[0])
-                        messagebox.showerror(APP_NAME, payload[0][:1500])
-                elif kind == "done":
-                    self.busy = False
-                    self.set_busy(False)
-                    self.last_file = payload[0]
-                    self.on_finished(payload[0])
+                        self.btn_ffmpeg.configure(text="Установить ffmpeg", state="normal")
+                        self.status("ffmpeg не установлен — доступно «Только звук (M4A)»", WARN)
+                    self.lbl_footer.configure(text=self._footer_text())
         except queue.Empty:
             pass
+        self._pump_tasks()
+        self._maybe_pending_analyze()
         self.after(120, self._poll)
 
-    def set_busy(self, value: bool) -> None:
-        self.busy = value
-        self.btn_check.configure(state="disabled" if value else "normal")
-        self.btn_dl.configure(state="disabled" if value or not self.info else "normal")
-        self.btn_cut.configure(state="disabled" if value else "normal")
-        self.btn_stop.configure(state="normal" if value else "disabled")
+    def _maybe_pending_analyze(self) -> None:
+        if not self.analyzing and self._pending_url:
+            url = self._pending_url
+            self._pending_url = None
+            self.url_var.set(url)
+            self.start_analyze()
 
-    # ── анализ ───────────────────────────────────────────────────────────────
+    # ── анализ ссылки ────────────────────────────────────────────────────────
     def _after_url_paste(self) -> None:
         """После вставки ссылки сразу запускаем проверку."""
-        if self.busy:
+        if self.analyzing:
             return
         if "youtu" in self.url_var.get().strip().lower():
             self.after(120, self.start_analyze)
 
+    def _update_analysis_ui(self) -> None:
+        busy = self.analyzing
+        self.btn_check.configure(state="disabled" if busy else "normal")
+        self.btn_dl.configure(state="disabled" if busy or not self.info else "normal")
+
     def start_analyze(self) -> None:
-        if self.busy:
-            return
         url = self.url_var.get().strip()
         if not url:
             return
-        if "youtu" not in url:
+        if "youtu" not in url.lower():
             self.status("Это не похоже на ссылку YouTube", WARN)
             return
         if not YTDLP.is_file():
             messagebox.showerror(APP_NAME, "yt-dlp не найден. Подождите загрузку при старте "
                                            "или положите yt-dlp.exe в папку bin.")
             return
+        if self.analyzing:
+            self._pending_url = url
+            return
+        self.analyzing = True
+        self._pending_url = None
         self.info = None
-        self.set_busy(True)
+        self._update_analysis_ui()
+        self.lbl_title.configure(text="Читаю метаданные…")
+        self.lbl_meta.configure(text="—")
+        self.lbl_lang.configure(text="")
         self.status("Читаю метаданные…", ACCENT)
         self.write_log(f"— проверяю {url}")
         cookies = None if self.cookies_var.get() == "нет" else self.cookies_var.get()
@@ -987,11 +1453,12 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
             info = analyze(url, cookies, lambda m: self.q.put(("log", m)))
             self.q.put(("analyzed", info))
         except Exception as exc:  # noqa: BLE001
-            self.q.put(("error", f"Не удалось прочитать видео:\n{exc}"))
+            self.q.put(("analyze_error", f"Не удалось прочитать видео:\n{exc}"))
 
     def on_analyzed(self, info: dict) -> None:
+        self.analyzing = False
         self.info = info
-        self.set_busy(False)
+        self._update_analysis_ui()
         self.lbl_title.configure(text=info["title"])
         meta = " · ".join(x for x in [info["uploader"], fmt_dur(info["duration"])] if x)
         if info.get("is_live"):
@@ -1026,24 +1493,14 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
             self.write_log("Русской дорожки не найдено.")
 
         self.write_log(f"Найдено дорожек: {len(a)}; вариантов качества: {len(v)}")
-        self.status("Проверено. Выберите параметры и нажмите «Скачать»", GOOD)
-        self.btn_dl.configure(state="normal")
+        self.status("Проверено. Выберите параметры и нажмите «Скачать → в очередь»", GOOD)
+        self._update_analysis_ui()
 
-    # ── скачивание ───────────────────────────────────────────────────────────
+    # ── параметры ────────────────────────────────────────────────────────────
     def pick_folder(self) -> None:
         d = filedialog.askdirectory(initialdir=self.folder_var.get() or DEFAULT_FOLDER)
         if d:
             self.folder_var.set(d)
-
-    def open_folder(self) -> None:
-        target = Path(self.folder_var.get() or DEFAULT_FOLDER)
-        if self.last_file and self.last_file.exists():
-            target = self.last_file.parent
-        try:
-            target.mkdir(parents=True, exist_ok=True)
-            os.startfile(str(target))  # noqa: S606
-        except OSError as exc:
-            self.write_log(f"Не удалось открыть папку: {exc}")
 
     def on_video_selected(self, _event=None) -> None:
         """Для VP9/VP8 лучше MKV: mp4 с ними совместим не везде."""
@@ -1070,6 +1527,15 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
                 self.container_var.set("mp4")
             self.cb_video.configure(state="readonly")
             self.on_video_selected()
+
+    def on_parallel_changed(self, _event=None) -> None:
+        try:
+            par = int(self.parallel_var.get())
+        except ValueError:
+            par = 2
+        self.cfg["parallel"] = par
+        save_config(self.cfg)
+        self._pump_tasks()
 
     def trim_range(self) -> tuple[float | None, float | None]:
         start = parse_timecode(self.trim_start_var.get())
@@ -1143,108 +1609,185 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         return cmd, {"video": v, "audio": a, "container": container,
                      "trim": (start, end)}
 
+    # ── очередь загрузок ─────────────────────────────────────────────────────
     def start_download(self) -> None:
-        if self.busy or not self.info:
+        """Добавляет текущую проверенную ссылку в очередь и очищает поле для следующей."""
+        if self.analyzing or not self.info:
             return
         try:
             cmd, sel = self.build_cmd()
         except Exception as exc:  # noqa: BLE001
             messagebox.showerror(APP_NAME, str(exc))
             return
-        if not self.ffmpeg_path:
-            if not messagebox.askyesno(
-                    APP_NAME,
-                    "ffmpeg не найден. Без него нельзя склеить видео со звуком "
-                    "и проставить тег языка.\n\nВсё равно продолжить?"):
-                return
-        if not self.ffmpeg_path and self.mode_var.get() != "audio":
-            messagebox.showerror(
-                APP_NAME,
-                "ffmpeg не найден — склеить видео со звуком в один файл нельзя.\n\n"
-                "Поставьте ffmpeg: choco install ffmpeg\n"
-                "или выберите «Только звук (без видео)».")
-            return
         self.cfg.update({"folder": self.folder_var.get(), "cookies": self.cookies_var.get(),
                          "mode": self.mode_var.get()})
         save_config(self.cfg)
 
-        self.last_file = None
-        self._stopping = False
-        self.set_busy(True)
-        self.pb["value"] = 0
-        self.status("Запускаю загрузку…", ACCENT)
-        desc = "только звук" if self.mode_var.get() == "audio" else (
-            sel["video"]["label"] if sel["video"] else "видео")
-        self.write_log(f"— скачиваю: {desc}")
-        self.write_log(f"— звук: {sel['audio']['label']}  →  формат {sel['audio']['id']}")
-        t0, t1 = sel["trim"]
-        if t0 is not None or t1 is not None:
-            self.write_log(f"— обрезка: {'начало' if t0 is None else fmt_tc(t0)} … "
-                           f"{'конец' if t1 is None else fmt_tc(t1)}"
-                           f"{' (точная)' if self.trim_precise_var.get() else ''}")
+        tid = self._next_tid
+        self._next_tid += 1
+        mode = self.mode_var.get()
+        a = sel["audio"]
+        v = sel["video"]
+        code = a["code"]
+        lang = "RU" if code == "ru" else (code.upper()[:3] if code and code != "und" else "—")
+        if mode == "av" and v:
+            what = f"Видео {v['height']}p · {sel['container'].upper()}"
+        else:
+            what = f"Аудио {sel['container'].upper()}"
+        what += f" · {lang}"
+
         ctx = {"folder": self.folder_var.get() or DEFAULT_FOLDER,
-               "audio_only": self.mode_var.get() == "audio",
-               "mode": self.mode_var.get(),
+               "audio_only": mode == "audio", "mode": mode,
                "vid": (self.info or {}).get("id")}
-        self.ctx = ctx
         stale = self._cleanup_fragments(ctx)
         if stale:
             self.write_log(f"— подчистил остатки прошлых попыток: {stale}")
-        threading.Thread(target=self._download_worker, args=(cmd, sel, ctx), daemon=True).start()
 
-    def _download_worker(self, cmd: list[str], sel: dict, ctx: dict) -> None:
+        task = {
+            "tid": tid, "num": tid, "title": self.info["title"], "what": what,
+            "mode": mode, "container": sel["container"], "sel": sel, "cmd": cmd, "ctx": ctx,
+            "state": "queued", "phase": "", "pct": 0.0, "text": "", "path": None,
+            "error": "", "proc": None, "started": False, "stop_requested": False,
+            "last_file": None,
+        }
+        self.tasks[tid] = task
+        self.task_order.append(tid)
+        self.tree.insert("", "end", iid=str(tid), values=self._row_values(task), tags=("queued",))
+        self.write_log(f"＋ [{tid}] в очередь: {self.info['title'][:70]}")
+        if mode == "audio":
+            self.write_log(f"   [{tid}] только звук → {sel['container']} · "
+                           f"{a['label']} (формат {a['id']})")
+        else:
+            self.write_log(f"   [{tid}] {v['label'] if v else 'видео'} + {a['label']} "
+                           f"(потоки {v['id'] if v else '?'}+{a['id']})")
+        t0, t1 = sel["trim"]
+        if t0 is not None or t1 is not None:
+            self.write_log(f"   [{tid}] обрезка: {'начало' if t0 is None else fmt_tc(t0)} … "
+                           f"{'конец' if t1 is None else fmt_tc(t1)}"
+                           f"{' (точная)' if self.trim_precise_var.get() else ''}")
+
+        # готовим поле под следующую ссылку
+        self.url_var.set("")
+        self.info = None
+        self.lbl_title.configure(text="Ссылка ещё не проверена")
+        self.lbl_meta.configure(text="Вставьте следующую ссылку — анализ запустится сам")
+        self.lbl_lang.configure(text="")
+        self.cb_video["values"] = []
+        self.cb_audio["values"] = []
+        self.cb_video.set("")
+        self.cb_audio.set("")
+        self._update_analysis_ui()
+        self.entry.focus_set()
+        self._pump_tasks()
+        self._update_queue_info()
+        self.status(f"Добавлено в очередь. Идёт: {self._running_count()}. "
+                    f"Можно сразу вставлять следующую ссылку.", GOOD)
+
+    def _parallel_limit(self) -> int:
+        try:
+            return max(1, int(self.parallel_var.get()))
+        except (TypeError, ValueError):
+            return 2
+
+    def _running_count(self) -> int:
+        return sum(1 for t in self.tasks.values() if t["state"] == "running")
+
+    def _pump_tasks(self) -> None:
+        limit = self._parallel_limit()
+        running = self._running_count()
+        for tid in self.task_order:
+            if running >= limit:
+                break
+            t = self.tasks.get(tid)
+            if t and t["state"] == "queued" and not t.get("started"):
+                t["started"] = True
+                t["state"] = "running"
+                t["phase"] = "Запуск…"
+                t["pct"] = 0.0
+                self._update_row(t)
+                threading.Thread(target=self._task_worker, args=(tid,), daemon=True).start()
+                running += 1
+        self._update_queue_info()
+
+    def _task_worker(self, tid: int) -> None:
+        t = self.tasks.get(tid)
+        if not t:
+            return
+        sel = t["sel"]
+        ctx = t["ctx"]
+        cmd = t["cmd"]
+        tag = f"[{t['num']}] "
         proc = None
         try:
             proc = spawn(cmd)
-            self.proc = proc
+            t["proc"] = proc
+            if t.get("stop_requested"):
+                kill_tree(proc)
             for raw in iter(proc.stdout.readline, b""):
                 line = ANSI_RE.sub("", raw.decode("utf-8", "replace")).strip()
                 if not line:
                     continue
                 if line.startswith("@P|"):
-                    self._on_progress(line[3:].split("|"))
+                    pct, text = self._parse_dl_progress(line[3:].split("|"))
+                    self.q.put(("task", tid, {"pct": pct, "text": text, "phase": "Скачивание"}))
                 elif line.startswith("@DONE|"):
-                    self.last_file = Path(line[6:].strip())
-                    self.q.put(("log", f"✓ сохранено: {self.last_file.name}"))
+                    t["last_file"] = Path(line[6:].strip())
                 else:
-                    self.q.put(("log", line))
+                    if "[Merger]" in line or "Merging formats" in line:
+                        self.q.put(("task", tid, {"phase": "Склейка"}))
+                    elif "[ExtractAudio]" in line:
+                        self.q.put(("task", tid, {"phase": "Извлечение звука"}))
+                    self.q.put(("log", tag + line))
             rc = proc.wait()
             if rc == 0:
-                path = self.last_file
+                path = t.get("last_file")
                 if not (path and Path(path).exists()):
                     path = self._find_output(ctx)
                 ok = bool(path and Path(path).exists())
                 if ok:
-                    self._tag_and_report(path, sel)
-                    ok = self._verify_output(path, ctx)
+                    self._tag_and_report(path, sel, tag)
+                    ok = self._verify_output(path, ctx, tag)
                 if ok:
                     dropped = self._cleanup_fragments(ctx, keep=path)
                     if dropped:
-                        self.q.put(("log", f"  убрано служебных файлов: {dropped}"))
+                        self.q.put(("log", tag + f"убрано служебных файлов: {dropped}"))
                 else:
                     left = self._find_fragments(ctx)
                     if left:
-                        self.q.put(("log", "⚠ Потоки остались отдельными файлами: "
-                                           + ", ".join(p.name for p in left)))
-                        self.q.put(("log", "  включите ffmpeg и повторите загрузку — "
-                                           "либо удалите эти файлы вручную"))
-                self.q.put(("done", path))
-            elif self._stopping:
-                self.q.put(("log", "(загрузка прервана пользователем)"))
+                        self.q.put(("log", tag + "⚠ Потоки остались отдельными файлами: "
+                                                   + ", ".join(p.name for p in left)))
+                if ok:
+                    self.q.put(("task", tid, {"state": "done", "pct": 100.0, "phase": "Готово",
+                                              "path": path, "text": ""}))
+                else:
+                    self.q.put(("task", tid, {"state": "error", "phase": "Ошибка",
+                                              "error": "склейка не удалась"}))
+                    self.q.put(("log", tag + "⚠ Не удалось получить один файл с видео и звуком"))
+            elif t.get("stop_requested"):
+                dropped = self._cleanup_fragments(ctx)
+                self.q.put(("log", tag + "остановлено" + (
+                    f", удалено недокачанных файлов: {dropped}" if dropped else "")))
+                self.q.put(("task", tid, {"state": "stopped", "phase": "Остановлено",
+                                          "pct": t.get("pct", 0.0), "text": ""}))
             else:
-                self.q.put(("error", f"yt-dlp завершился с кодом {rc}. "
-                                     f"Подробности в логе выше."))
+                self.q.put(("task", tid, {"state": "error", "phase": "Ошибка",
+                                          "error": f"yt-dlp код {rc}", "text": ""}))
+                self.q.put(("log", tag + f"⚠ yt-dlp завершился с кодом {rc} — "
+                                           f"подробности в логе выше"))
         except Exception as exc:  # noqa: BLE001
-            self.q.put(("error", f"Сбой загрузки: {exc}"))
+            self.q.put(("task", tid, {"state": "error", "phase": "Ошибка", "error": str(exc),
+                                      "text": ""}))
+            self.q.put(("log", tag + f"⚠ сбой загрузки: {exc}"))
         finally:
-            self.proc = None
+            t["proc"] = None
+            t["started"] = False
             try:
                 if proc and proc.stdout:
                     proc.stdout.close()
             except OSError:
                 pass
 
-    def _on_progress(self, parts: list[str]) -> None:
+    def _parse_dl_progress(self, parts: list[str]) -> tuple[float, str]:
         def num(x):
             try:
                 return float(x)
@@ -1254,28 +1797,226 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         downloaded = num(parts[0])
         total = num(parts[1]) or num(parts[2])
         speed = num(parts[3])
-        eta = parts[4]
+        eta = parts[4] if len(parts) > 4 else ""
         frag_i, frag_n = num(parts[5]), num(parts[6])
-        fmt_id = parts[7] if len(parts) > 7 else ""
 
         if total > 0:
             pct = downloaded / total * 100
         elif frag_n > 0:
             pct = frag_i / frag_n * 100
         else:
-            pct = 0
+            pct = 0.0
         bits = []
-        if fmt_id and fmt_id != "NA":
-            bits.append(f"поток {fmt_id}")
-        bits.append(f"{pct:5.1f}%")
-        if downloaded:
-            bits.append(f"{fmt_bytes(downloaded)}{' / ' + fmt_bytes(total) if total else ''}")
         if speed:
             bits.append(f"{fmt_bytes(speed)}/с")
         e = fmt_eta(eta)
         if e:
-            bits.append(f"осталось {e}")
-        self.q.put(("prog", pct, " · ".join(bits)))
+            bits.append(e)
+        return max(0.0, min(100.0, pct)), " · ".join(bits)
+
+    @staticmethod
+    def _bar(pct: float, width: int = 8) -> str:
+        pct = max(0.0, min(100.0, float(pct or 0)))
+        filled = int(round(pct / 100 * width))
+        return "█" * filled + "░" * (width - filled)
+
+    def _row_values(self, t: dict) -> tuple:
+        state = t.get("state", "queued")
+        pct = float(t.get("pct") or 0.0)
+        if state == "queued":
+            prog = "—"
+            st = "В очереди"
+        else:
+            prog = f"{self._bar(pct)} {pct:3.0f}%"
+            if state == "running":
+                st = t.get("phase") or "Скачивание"
+                if t.get("text"):
+                    st += " · " + t["text"]
+            elif state == "done":
+                st = "Готово"
+            elif state == "stopped":
+                st = "Остановлено"
+            else:
+                reason = t.get("error") or ""
+                if len(reason) > 26:
+                    reason = reason[:25] + "…"
+                st = "Ошибка" + (f": {reason}" if reason else "")
+        title = t.get("title") or ""
+        return (t["num"], title, t.get("what", ""), prog, st)
+
+    def _update_row(self, t: dict) -> None:
+        iid = str(t["tid"])
+        if not self.tree.exists(iid):
+            return
+        try:
+            self.tree.item(iid, values=self._row_values(t), tags=(t.get("state", "queued"),))
+        except tk.TclError:
+            pass
+
+    def _apply_task_patch(self, tid: int, patch: dict) -> None:
+        t = self.tasks.get(tid)
+        if not t:
+            return
+        t.update(patch)
+        if patch.get("state") == "done" and t.get("path"):
+            self.last_file = Path(t["path"])
+            if not self.file_var.get().strip():
+                self.file_var.set(str(t["path"]))
+                self.on_file_selected()
+        self._update_row(t)
+        self._update_queue_info()
+
+    def _update_queue_info(self) -> None:
+        ts = list(self.tasks.values())
+        if not ts:
+            self.lbl_queue_info.configure(text="Очередь пуста — проверьте ссылку и нажмите "
+                                               "«Скачать → в очередь»")
+            return
+        run = sum(1 for t in ts if t["state"] == "running")
+        q = sum(1 for t in ts if t["state"] == "queued")
+        done = sum(1 for t in ts if t["state"] == "done")
+        err = sum(1 for t in ts if t["state"] == "error")
+        stop = sum(1 for t in ts if t["state"] == "stopped")
+        parts = [f"всего: {len(ts)}"]
+        if run:
+            parts.append(f"идёт: {run}")
+        if q:
+            parts.append(f"в очереди: {q}")
+        if done:
+            parts.append(f"готово: {done}")
+        if err:
+            parts.append(f"ошибок: {err}")
+        if stop:
+            parts.append(f"остановлено: {stop}")
+        self.lbl_queue_info.configure(text="  ·  ".join(parts))
+
+    def _selected_tids(self) -> list[int]:
+        out = []
+        for iid in self.tree.selection():
+            try:
+                out.append(int(iid))
+            except ValueError:
+                pass
+        return out
+
+    def stop_selected(self) -> None:
+        tids = self._selected_tids()
+        if not tids:
+            self.status("Выберите задачу в очереди (клик по строке)", WARN)
+            return
+        for tid in tids:
+            t = self.tasks.get(tid)
+            if not t:
+                continue
+            if t["state"] == "running":
+                t["stop_requested"] = True
+                proc = t.get("proc")
+                if proc:
+                    kill_tree(proc)
+                self.write_log(f"[{t['num']}] — останавливаю…")
+            elif t["state"] == "queued":
+                t["state"] = "stopped"
+                t["phase"] = "Остановлено"
+                self._update_row(t)
+        self._update_queue_info()
+
+    def retry_selected(self) -> None:
+        tids = self._selected_tids()
+        n = 0
+        for tid in tids:
+            t = self.tasks.get(tid)
+            if t and t["state"] in ("error", "stopped"):
+                t.update({"state": "queued", "phase": "", "pct": 0.0, "text": "", "path": None,
+                          "error": "", "started": False, "stop_requested": False,
+                          "last_file": None})
+                self._update_row(t)
+                n += 1
+        if not n:
+            self.status("Нет выбранных остановленных или ошибочных задач", MUTED)
+            return
+        self.write_log(f"— повторяю задач: {n}")
+        self._pump_tasks()
+        self._update_queue_info()
+
+    def remove_selected(self) -> None:
+        tids = self._selected_tids()
+        if not tids:
+            return
+        for tid in tids:
+            t = self.tasks.get(tid)
+            if t:
+                if t["state"] == "running":
+                    t["stop_requested"] = True
+                    proc = t.get("proc")
+                    if proc:
+                        kill_tree(proc)
+                    self._cleanup_fragments(t["ctx"])
+            self.tasks.pop(tid, None)
+            if tid in self.task_order:
+                self.task_order.remove(tid)
+            if self.tree.exists(str(tid)):
+                self.tree.delete(str(tid))
+        self.write_log(f"— убрано из очереди: {len(tids)}")
+        self._pump_tasks()
+        self._update_queue_info()
+
+    def clear_finished(self) -> None:
+        removed = 0
+        for tid in list(self.task_order):
+            t = self.tasks.get(tid)
+            if t and t["state"] in ("done", "error", "stopped"):
+                self.tasks.pop(tid, None)
+                self.task_order.remove(tid)
+                if self.tree.exists(str(tid)):
+                    self.tree.delete(str(tid))
+                removed += 1
+        if removed:
+            self.write_log(f"— очищено завершённых задач: {removed}")
+            self._update_queue_info()
+
+    def open_selected_file(self) -> None:
+        tids = self._selected_tids()
+        for tid in tids:
+            t = self.tasks.get(tid)
+            path = (t or {}).get("path")
+            if path and Path(path).exists():
+                try:
+                    os.startfile(str(path))  # noqa: S606
+                except OSError as exc:
+                    self.write_log(f"Не удалось открыть файл: {exc}")
+                return
+        self.status("У выбранной задачи ещё нет готового файла", MUTED)
+
+    def open_folder(self) -> None:
+        target = None
+        tids = self._selected_tids()
+        if tids:
+            p = (self.tasks.get(tids[0]) or {}).get("path")
+            if p and Path(p).exists():
+                target = Path(p).parent
+        if target is None and self.last_file and Path(self.last_file).exists():
+            target = Path(self.last_file).parent
+        if target is None:
+            target = Path(self.folder_var.get() or DEFAULT_FOLDER)
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(target))  # noqa: S606
+        except OSError as exc:
+            self.write_log(f"Не удалось открыть папку: {exc}")
+
+    def _on_tree_double(self, _event=None) -> None:
+        self.open_selected_file()
+
+    def _on_tree_menu(self, event):
+        row = self.tree.identify_row(event.y)
+        if row:
+            if row not in self.tree.selection():
+                self.tree.selection_set(row)
+            try:
+                self._tree_menu.tk_popup(event.x_root, event.y_root)
+            finally:
+                self._tree_menu.grab_release()
+        return "break"
 
     def _find_output(self, ctx: dict) -> Path | None:
         folder = Path(ctx["folder"])
@@ -1332,25 +2073,25 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
                 pass
         return removed
 
-    def _verify_output(self, path: Path, ctx: dict) -> bool:
+    def _verify_output(self, path: Path, ctx: dict, tag: str = "") -> bool:
         """Проверяет, что получился один файл с нужным набором дорожек."""
         media = probe_media(path)
         if not media:
             return True  # нет ffprobe — не мешаем работать
         if ctx.get("mode") == "audio":
             if media.get("video"):
-                self.q.put(("log", "⚠ В файле оказалось видео — ожидался только звук"))
+                self.q.put(("log", tag + "⚠ В файле оказалось видео — ожидался только звук"))
             return True
         if not media.get("video") or not media.get("audio"):
             missing = "видео" if not media.get("video") else "звука"
-            self.q.put(("log", f"⚠ В итоговом файле нет {missing} — склейка не удалась"))
+            self.q.put(("log", tag + f"⚠ В итоговом файле нет {missing} — склейка не удалась"))
             return False
         return True
 
-    def _tag_and_report(self, path: Path, sel: dict) -> None:
+    def _tag_and_report(self, path: Path, sel: dict, tag: str = "") -> None:
         code = sel["audio"]["code"]
         size = path.stat().st_size if path.exists() else 0
-        self.q.put(("log", f"✓ {path.name}  ({fmt_bytes(size)})"))
+        self.q.put(("log", tag + f"✓ {path.name}  ({fmt_bytes(size)})"))
         probe = shutil.which("ffprobe")
         if probe and path.suffix.lower() in (".mp4", ".mkv", ".m4a", ".webm", ".mp3"):
             try:
@@ -1360,25 +2101,15 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
                      "-of", "default=noprint_wrappers=1", str(path)],
                     capture_output=True, creationflags=CREATE_NO_WINDOW, timeout=60)
                 txt = out.stdout.decode("utf-8", "replace")
-                tag = re.search(r"TAG:language=(\S+)", txt)
-                have = tag.group(1) if tag else "—"
+                tag_l = re.search(r"TAG:language=(\S+)", txt)
+                have = tag_l.group(1) if tag_l else "—"
                 mark = ""
                 if code not in ("und", "", None):
                     want3 = iso639_2(code)
                     mark = "  ✓" if have == want3 or have.startswith(code[:2]) else "  ⚠"
-                self.q.put(("log", f"  звук: {codec_guess(txt)}, тег языка: {have}{mark}"))
+                self.q.put(("log", tag + f"  звук: {codec_guess(txt)}, тег языка: {have}{mark}"))
             except (OSError, subprocess.SubprocessError):
                 pass
-
-    def on_finished(self, path: Path | None) -> None:
-        self.pb["value"] = 1000
-        if path and Path(path).exists():
-            self.status(f"Готово: {Path(path).name}", GOOD)
-            if not self.file_var.get().strip():
-                self.file_var.set(str(path))
-                self.on_file_selected()
-        else:
-            self.status("Готово", GOOD)
 
     # ── вырезание фрагмента из файла ─────────────────────────────────────────
     def pick_file(self) -> None:
@@ -1421,9 +2152,7 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         if what in ("av", "a_m4a", "a_mp3") and not has_audio:
             raise ValueError("В этом файле нет звуковой дорожки")
 
-        if what == "av":
-            out_ext = "mkv" if ext in ("mkv", "webm") else "mp4"
-        elif what == "v":
+        if what in ("av", "v"):
             out_ext = "mkv" if ext in ("mkv", "webm") else "mp4"
         elif what == "a_m4a":
             out_ext = "m4a"
@@ -1449,9 +2178,8 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         else:
             args += ["-map", "0:a:0", "-vn"]
 
-        reencode_video = precise or (what == "v" and vcodec in ("vp9", "av1", "vp8"))
         if what in ("av", "v"):
-            if precise or (what == "v" and reencode_video):
+            if precise or (what == "v" and vcodec in ("vp9", "av1", "vp8")):
                 args += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
                          "-pix_fmt", "yuv420p"]
             else:
@@ -1475,7 +2203,7 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         return args, out
 
     def start_cut(self) -> None:
-        if self.busy:
+        if self.cut_busy:
             return
         try:
             src = Path(self.file_var.get().strip())
@@ -1502,22 +2230,26 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
             messagebox.showerror(APP_NAME, str(exc))
             return
 
-        self.last_file = out
-        self._stopping = False
-        self.ctx = None
-        self.set_busy(True)
-        self.pb["value"] = 0
-        self.status("Вырезаю фрагмент…", ACCENT)
+        self.cut_busy = True
+        self._cut_stopping = False
+        self.cut_target = out
+        self._update_cut_ui()
+        self.cut_pb["value"] = 0
+        self.lbl_cut_status.configure(text="Вырезаю фрагмент…", foreground=ACCENT)
         self.write_log(f"— вырезаю {fmt_tc(start)} … {fmt_tc(end) if end else 'конец'} "
                        f"→ {out.name}")
         threading.Thread(target=self._cut_worker,
                          args=(args, out, (end - start) if end else dur), daemon=True).start()
 
+    def _update_cut_ui(self) -> None:
+        self.btn_cut.configure(state="disabled" if self.cut_busy else "normal")
+        self.btn_cut_stop.configure(state="normal" if self.cut_busy else "disabled")
+
     def _cut_worker(self, args: list[str], out: Path, duration: float) -> None:
         proc = None
         try:
             proc = spawn(args)
-            self.proc = proc
+            self.cut_proc = proc
             for raw in iter(proc.stdout.readline, b""):
                 line = ANSI_RE.sub("", raw.decode("utf-8", "replace")).strip()
                 if not line:
@@ -1530,46 +2262,63 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
                         continue
                     sec = min(sec, duration)
                     pct = sec / duration * 100
-                    self.q.put(("prog", pct,
+                    self.q.put(("cut_prog", pct,
                                 f"{pct:5.1f}% · {fmt_dur(sec)} / {fmt_dur(duration)}"))
-                elif key == "speed" and value and value != "N/A":
-                    self._cut_speed = value
                 elif key == "progress":
                     if value == "end":
-                        self.q.put(("prog", 100.0, "100.0% · готово"))
+                        self.q.put(("cut_prog", 100.0, "100% · готово"))
                 elif "=" not in line:
                     self.q.put(("log", line))
             rc = proc.wait()
             if rc == 0 and out.exists():
                 self.q.put(("log", f"✓ {out.name}  ({fmt_bytes(out.stat().st_size)})"))
-                self.q.put(("done", out))
-            elif self._stopping:
+                self.q.put(("cut_done", out))
+            elif self._cut_stopping:
                 self.q.put(("log", "(обрезка прервана пользователем)"))
+                self.q.put(("cut_error", "Остановлено"))
             else:
-                self.q.put(("error", f"ffmpeg завершился с кодом {rc}. "
-                                     f"Подробности в логе выше."))
+                self.q.put(("cut_error", f"ffmpeg завершился с кодом {rc}. "
+                                         f"Подробности в логе выше."))
         except Exception as exc:  # noqa: BLE001
-            self.q.put(("error", f"Сбой обрезки: {exc}"))
+            self.q.put(("cut_error", f"Сбой обрезки: {exc}"))
         finally:
-            self.proc = None
-            try:
-                if proc and proc.stdout:
-                    proc.stdout.close()
-            except OSError:
-                pass
+            self.cut_proc = None
 
-    def stop(self) -> None:
-        if self.proc:
-            self._stopping = True
-            self.write_log("— останавливаю…")
-            kill_tree(self.proc)
-            ctx = getattr(self, "ctx", None)
-            if ctx:
-                removed = self._cleanup_fragments(ctx)
-                if removed:
-                    self.write_log(f"— удалено недокачанных файлов: {removed}")
-        self.set_busy(False)
-        self.status("Остановлено", WARN)
+    def _on_cut_done(self, path) -> None:
+        self.cut_busy = False
+        self._update_cut_ui()
+        self.cut_last_file = Path(path)
+        self.last_file = Path(path)
+        self.cut_pb["value"] = 1000
+        self.lbl_cut_status.configure(text=f"Готово: {Path(path).name}", foreground=GOOD)
+        self.status(f"Фрагмент сохранён: {Path(path).name}", GOOD)
+        if not self.file_var.get().strip():
+            self.file_var.set(str(path))
+            self.on_file_selected()
+
+    def _on_cut_error(self, msg: str) -> None:
+        self.cut_busy = False
+        self._update_cut_ui()
+        if self._cut_stopping:
+            self.lbl_cut_status.configure(text="Остановлено", foreground=WARN)
+            return
+        self.lbl_cut_status.configure(text="Ошибка", foreground=BAD)
+        self.write_log(msg)
+        messagebox.showerror(APP_NAME, msg[:1500])
+
+    def stop_cut(self) -> None:
+        if self.cut_proc:
+            self._cut_stopping = True
+            self.write_log("— останавливаю обрезку…")
+            kill_tree(self.cut_proc)
+            target = getattr(self, "cut_target", None)
+            if target:
+                try:
+                    Path(target).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        self.cut_busy = False
+        self._update_cut_ui()
 
 
 def codec_guess(txt: str) -> str:
@@ -1580,26 +2329,52 @@ def codec_guess(txt: str) -> str:
 
 
 # ── CLI-режим для проверки логики ────────────────────────────────────────────
-def selftest(url: str) -> int:
+def selftest(url: str, out_path: str | None = None) -> int:
+    lines: list[str] = []
+
+    def out(text: str = "") -> None:
+        lines.append(text)
+        print(text)
+
     if not YTDLP.is_file():
-        print("yt-dlp.exe не найден:", YTDLP)
+        ensure_ytdlp(lambda m: None)  # скачает yt-dlp.exe в bin рядом с exe/скриптом
+    if not YTDLP.is_file():
+        out("yt-dlp.exe не найден: " + str(YTDLP))
+        _write_report(out_path, lines)
         return 1
-    print("Анализ:", url)
-    info = analyze(url, None)
-    print(f"\nНазвание: {info['title']}")
-    print(f"Автор:    {info['uploader']}   Длительность: {fmt_dur(info['duration'])}")
+    try:
+        out("Анализ: " + url)
+        info = analyze(url, None)
+        out("\nНазвание: " + info["title"])
+        out(f"Автор:    {info['uploader']}   Длительность: {fmt_dur(info['duration'])}")
 
-    print("\nВидео:")
-    dv = pick_default_video(info["video_choices"])
-    for i, c in enumerate(info["video_choices"]):
-        print(f"  [{'*' if i == dv else ' '}] {i:2d}. {c['label']}   (id={c['id']})")
+        out("\nВидео:")
+        dv = pick_default_video(info["video_choices"])
+        for i, c in enumerate(info["video_choices"]):
+            out(f"  [{'*' if i == dv else ' '}] {i:2d}. {c['label']}   (id={c['id']})")
 
-    print("\nАудио:")
-    da = pick_default_audio(info["audio_choices"])
-    for i, c in enumerate(info["audio_choices"]):
-        print(f"  [{'*' if i == da else ' '}] {i:2d}. {c['label']}   (id={c['id']}, "
-              f"lang={c['code']})")
-    return 0
+        out("\nАудио:")
+        da = pick_default_audio(info["audio_choices"])
+        for i, c in enumerate(info["audio_choices"]):
+            out(f"  [{'*' if i == da else ' '}] {i:2d}. {c['label']}   (id={c['id']}, "
+                f"lang={c['code']})")
+        if not info["audio_choices"]:
+            raise RuntimeError("не найдено ни одной звуковой дорожки")
+        _write_report(out_path, lines)
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        out("SELFTEST ERROR: " + repr(exc))
+        _write_report(out_path, lines)
+        return 1
+
+
+def _write_report(out_path: str | None, lines: list[str]) -> None:
+    if not out_path:
+        return
+    try:
+        Path(out_path).write_text("\n".join(lines), encoding="utf-8")
+    except OSError:
+        pass
 
 
 def enable_dpi_awareness() -> None:
@@ -1620,12 +2395,18 @@ def enable_dpi_awareness() -> None:
 
 
 def main() -> int:
+    # у оконного .exe нет консоли: print() не должен падать
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
     if "--selftest" in sys.argv:
         idx = sys.argv.index("--selftest")
         if len(sys.argv) <= idx + 1:
-            print("usage: yt_helper.py --selftest <url>")
+            print("usage: yt_helper.py --selftest <url> [report.txt]")
             return 2
-        return selftest(sys.argv[idx + 1])
+        out_path = sys.argv[idx + 2] if len(sys.argv) > idx + 2 else None
+        return selftest(sys.argv[idx + 1], out_path)
     if tk is None:
         print("tkinter не установлен — GUI недоступен.")
         return 1

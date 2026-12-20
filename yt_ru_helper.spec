@@ -11,8 +11,10 @@ EXCLUDES = [
     # числа/статистика/текст
     "decimal", "_decimal", "_pydecimal", "statistics", "fractions", "csv",
     "difflib", "pprint", "pickle", "_compat_pickle", "gettext", "calendar",
-    # архивы (нужен только zipfile — он остаётся)
-    "tarfile", "bz2", "_bz2", "lzma", "_lzma", "compression", "_zstd",
+    # архивы (нужен только zipfile — он остаётся).
+    # ВАЖНО: "compression" исключать нельзя — его импортирует gzip (Python 3.14),
+    # через который ставится ffmpeg; bz2/lzma/zstd в zipfile обёрнуты в try/except.
+    "tarfile", "bz2", "_bz2", "lzma", "_lzma", "_zstd",
     # сеть/CLI-утилиты
     "argparse", "netrc", "ftplib",
     # то, чего в приложении точно нет

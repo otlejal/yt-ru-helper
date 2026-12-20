@@ -22,10 +22,12 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.request
 from pathlib import Path
 
 APP_NAME = "YT-RU-Helper"
+APP_VERSION = "1.0.1"
 if getattr(sys, "frozen", False):
     # запущено как .exe (PyInstaller): exe лежит рядом с папкой bin, а ресурсы — во временной распаковке
     APP_DIR = Path(sys.executable).resolve().parent
@@ -33,14 +35,39 @@ if getattr(sys, "frozen", False):
 else:
     APP_DIR = Path(__file__).resolve().parent
     RES_DIR = APP_DIR
-BIN_DIR = APP_DIR / "bin"
-YTDLP = BIN_DIR / "yt-dlp.exe"
 YTDLP_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
 CONFIG_DIR = Path(os.environ.get("APPDATA") or Path.home()) / APP_NAME
 CONFIG_FILE = CONFIG_DIR / "config.json"
+LOG_FILE = CONFIG_DIR / "app.log"
+LOCAL_FALLBACK_BIN = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")) \
+    / APP_NAME / "bin"
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 DEFAULT_FOLDER = str(Path.home() / "Downloads" / "yt")
+
+
+def _writable_dir(path: Path) -> bool:
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / ".write_test"
+        probe.write_bytes(b"ok")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def _pick_bin_dir() -> Path:
+    """bin рядом с программой; если туда писать нельзя (Program Files и т.п.) —
+    %LOCALAPPDATA%\\YT-RU-Helper\\bin."""
+    for cand in (APP_DIR / "bin", LOCAL_FALLBACK_BIN):
+        if _writable_dir(cand):
+            return cand
+    return APP_DIR / "bin"
+
+
+BIN_DIR = _pick_bin_dir()
+YTDLP = BIN_DIR / "yt-dlp.exe"
 
 
 def resource_path(rel: str) -> Path:
@@ -257,6 +284,7 @@ def find_ffmpeg() -> tuple[str | None, str | None]:
         candidates.append(Path(exe))
     candidates += [
         BIN_DIR / "ffmpeg.exe",
+        LOCAL_FALLBACK_BIN / "ffmpeg.exe",
         Path(r"C:\ProgramData\chocolatey\bin\ffmpeg.exe"),
         Path(r"C:\ffmpeg\bin\ffmpeg.exe"),
     ]
@@ -293,6 +321,11 @@ def load_config() -> dict:
     except (TypeError, ValueError):
         par = 2
     cfg["parallel"] = max(1, min(6, par))
+    try:
+        th = int(cfg.get("aria_threads", 0))
+    except (TypeError, ValueError):
+        th = 0
+    cfg["aria_threads"] = th if th in ARIA2_THREADS else 0
     # контейнер и обрезку не запоминаем: они зависят от выбора в конкретной сессии
     for key in ("container", "trim_start", "trim_end", "trim_precise"):
         cfg.pop(key, None)
@@ -352,13 +385,18 @@ def ensure_ytdlp(log=print) -> bool:
     """Скачивает yt-dlp.exe при первом запуске (в папку bin рядом со скриптом)."""
     if YTDLP.is_file():
         return True
-    BIN_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        BIN_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        log(f"Не удалось создать папку {BIN_DIR}: {exc}")
+        return False
     log(f"Скачиваю yt-dlp.exe → {YTDLP}")
     try:
         req = urllib.request.Request(YTDLP_URL, headers={"User-Agent": f"{APP_NAME}/1.0"})
         with urllib.request.urlopen(req, timeout=60) as resp, open(str(YTDLP) + ".tmp", "wb") as fh:
             total = int(resp.headers.get("Content-Length") or 0)
             got = 0
+            last = -1
             while True:
                 chunk = resp.read(262144)
                 if not chunk:
@@ -366,9 +404,12 @@ def ensure_ytdlp(log=print) -> bool:
                 fh.write(chunk)
                 got += len(chunk)
                 if total:
-                    log(f"  {got * 100 // total}%")
+                    step = got * 100 // total
+                    if step >= last + 10:
+                        last = step
+                        log(f"  yt-dlp.exe: {step}% ({fmt_bytes(got)} из {fmt_bytes(total)})")
         os.replace(str(YTDLP) + ".tmp", YTDLP)
-        log("yt-dlp готов.")
+        log("✓ yt-dlp готов")
         return True
     except Exception as exc:  # noqa: BLE001
         log(f"Не удалось скачать yt-dlp: {exc}")
@@ -421,7 +462,11 @@ def install_ffmpeg(log=print) -> tuple[str | None, str | None]:
     import tempfile
     import zipfile
 
-    BIN_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        BIN_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        log(f"✗ Не удалось создать папку {BIN_DIR}: {exc}")
+        return None, None
     tmp_dir = Path(tempfile.gettempdir())
     ff_exe = BIN_DIR / "ffmpeg.exe"
     fp_exe = BIN_DIR / "ffprobe.exe"
@@ -488,12 +533,83 @@ def install_ffmpeg(log=print) -> tuple[str | None, str | None]:
                 pass
             if works():
                 log("✓ ffmpeg установлен" + (" (+ ffprobe)" if fp_exe.is_file() else ""))
+                log(f"  папка: {BIN_DIR}")
                 return str(ff_exe), str(BIN_DIR)
             log("в архиве нет рабочего ffmpeg.exe")
         except Exception as exc:  # noqa: BLE001
             log(f"Не удалось скачать ffmpeg ({url}): {exc}")
         cleanup()
+    log("✗ ffmpeg установить не удалось. Проверьте интернет (GitHub / gyan.dev) "
+        "и нажмите «Установить ffmpeg» в футере ещё раз.")
     return None, None
+
+
+def ffmpeg_version(path: str | None = None) -> str:
+    """'6.1.1-essentials_build-...' из `ffmpeg -version` или '' при ошибке."""
+    exe = path or find_ffmpeg()[0]
+    if not exe:
+        return ""
+    try:
+        out = subprocess.run([exe, "-version"], capture_output=True,
+                             creationflags=CREATE_NO_WINDOW, timeout=20)
+        txt = (out.stdout or b"").decode("utf-8", "replace")
+        first = txt.splitlines()[0] if txt else ""
+        first = first.split(" Copyright")[0].strip()
+        return first.replace("ffmpeg version", "").strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+ARIA2_URL = "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip"
+ARIA2 = BIN_DIR / "aria2c.exe"
+ARIA2_THREADS = (0, 4, 8, 16)          # 0 = обычная загрузка встроенным загрузчиком
+ARIA2_LABELS = ["обычная (1 соединение)", "×4 · aria2c", "×8 · aria2c", "×16 · aria2c"]
+
+
+def ensure_aria2c(log=print) -> str | None:
+    """Скачивает aria2c.exe (многопоточный загрузчик, ~2,4 МБ zip) в папку bin."""
+    if ARIA2.is_file():
+        return str(ARIA2)
+    import tempfile
+    import zipfile
+
+    try:
+        BIN_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        log(f"Не удалось создать папку {BIN_DIR}: {exc}")
+        return None
+    tmp = Path(tempfile.gettempdir()) / "ytrh_aria2.zip"
+    try:
+        log(f"Скачиваю aria2c → {BIN_DIR}")
+        _download_file(ARIA2_URL, tmp, log, "aria2c.zip")
+        member = None
+        with zipfile.ZipFile(tmp) as zf:
+            for name in zf.namelist():
+                if name.replace("\\", "/").rsplit("/", 1)[-1].lower() == "aria2c.exe":
+                    member = name
+                    break
+            if not member:
+                log("в архиве aria2 нет aria2c.exe")
+                return None
+            with zf.open(member) as src, open(ARIA2, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        res = subprocess.run([str(ARIA2), "--version"], capture_output=True,
+                             creationflags=CREATE_NO_WINDOW, timeout=20)
+        if res.returncode == 0:
+            log("✓ aria2c готов (ускорение включится для новых задач)")
+            return str(ARIA2)
+        log("скачанный aria2c не запускается")
+    except Exception as exc:  # noqa: BLE001
+        log(f"Не удалось скачать aria2c: {exc}")
+    try:
+        ARIA2.unlink()
+    except OSError:
+        pass
+    return None
 
 
 def ytdlp_version() -> str:
@@ -705,6 +821,8 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         self.parallel_var = tk.StringVar(value=str(self.cfg.get("parallel", 2)))
         self._updating_ytdlp = False
         self._installing_ffmpeg = False
+        self._installing_aria = False
+        self.aria2_path: str | None = str(ARIA2) if ARIA2.is_file() else None
 
         try:
             icon = resource_path("assets/icon.ico")
@@ -715,9 +833,42 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
 
         self._style()
         self._build()
+        self._session_log_start()
         self.bind("<Control-KeyPress>", self._window_ctrl)
         self.after(120, self._poll)
         threading.Thread(target=self._boot, daemon=True).start()
+
+    # ── журнал (в окне и в файле) ────────────────────────────────────────────
+    def _session_log_start(self) -> None:
+        try:
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            if LOG_FILE.exists() and LOG_FILE.stat().st_size > 512 * 1024:
+                old = LOG_FILE.with_name("app.old.log")
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+                LOG_FILE.replace(old)
+        except OSError:
+            pass
+        self.write_log(f"=== {APP_NAME} v{APP_VERSION} · {time.strftime('%d.%m.%Y %H:%M:%S')} ===")
+        self.write_log(f"программа: {APP_DIR}")
+        self.write_log(f"bin: {BIN_DIR}")
+        if self.ffmpeg_path:
+            ver = ffmpeg_version(self.ffmpeg_path)
+            self.write_log(f"ffmpeg: {self.ffmpeg_path}" + (f" ({ver})" if ver else ""))
+        else:
+            self.write_log("ffmpeg: не найден — установлю автоматически")
+        self.write_log(f"журнал: {LOG_FILE}")
+
+    def open_log_file(self) -> None:
+        try:
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            if not LOG_FILE.exists():
+                LOG_FILE.write_text("", encoding="utf-8")
+            os.startfile(str(LOG_FILE))  # noqa: S606
+        except OSError as exc:
+            self.status(f"Не удалось открыть журнал: {exc}", WARN)
 
     # ── внешний вид ──────────────────────────────────────────────────────────
     def _style(self) -> None:
@@ -868,7 +1019,11 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         head.columnconfigure(1, weight=1)
         tk.Frame(head, bg=ACCENT, width=4, height=40).grid(row=0, column=0, rowspan=2, sticky="ns",
                                                             padx=(0, 12))
-        ttk.Label(head, text="YT-RU-Helper", style="H1.TLabel").grid(row=0, column=1, sticky="w")
+        titlerow = ttk.Frame(head)
+        titlerow.grid(row=0, column=1, sticky="w")
+        ttk.Label(titlerow, text="YT-RU-Helper", style="H1.TLabel").pack(side="left")
+        ttk.Label(titlerow, text=f"v{APP_VERSION}", style="Muted.TLabel").pack(
+            side="left", padx=(10, 0), pady=(9, 0))
         ttk.Label(head, text="YouTube: нужная языковая дорожка, только звук, обрезка и очередь "
                              "загрузок",
                   style="Muted.TLabel").grid(row=1, column=1, sticky="w", pady=(2, 0))
@@ -900,16 +1055,19 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         foot.columnconfigure(0, weight=1)
         self.lbl_status = ttk.Label(foot, text="Готов к работе", style="Muted.TLabel")
         self.lbl_status.grid(row=0, column=0, sticky="w")
+        self.btn_log = ttk.Button(foot, text="Журнал", style="Sm.TButton",
+                                  command=self.open_log_file)
+        self.btn_log.grid(row=0, column=1, sticky="e", padx=(0, 6))
         self.btn_upd_yt = ttk.Button(foot, text="⟳ yt-dlp", style="Sm.TButton",
                                      command=self.manual_update_ytdlp)
-        self.btn_upd_yt.grid(row=0, column=1, sticky="e", padx=(0, 6))
+        self.btn_upd_yt.grid(row=0, column=2, sticky="e", padx=(0, 6))
         self.btn_ffmpeg = ttk.Button(foot, text="Установить ffmpeg", style="Sm.TButton",
                                      command=self.manual_install_ffmpeg)
-        self.btn_ffmpeg.grid(row=0, column=2, sticky="e", padx=(0, 10))
+        self.btn_ffmpeg.grid(row=0, column=3, sticky="e", padx=(0, 10))
         if self.ffmpeg_path:
             self.btn_ffmpeg.configure(text="ffmpeg есть", state="disabled")
         self.lbl_footer = ttk.Label(foot, text="", style="Muted.TLabel")
-        self.lbl_footer.grid(row=0, column=3, sticky="e")
+        self.lbl_footer.grid(row=0, column=4, sticky="e")
 
     # ── вкладка «скачать» ────────────────────────────────────────────────────
     def _build_download_tab(self, t: ttk.Frame) -> None:
@@ -963,6 +1121,9 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         self.trim_start_var = tk.StringVar(value="")
         self.trim_end_var = tk.StringVar(value="")
         self.trim_precise_var = tk.BooleanVar(value=False)
+        _th = int(self.cfg.get("aria_threads", 0) or 0)
+        self.aria_var = tk.StringVar(
+            value=ARIA2_LABELS[ARIA2_THREADS.index(_th) if _th in ARIA2_THREADS else 0])
 
         lab("Что сохранить", 0, 0)
         modes = ttk.Frame(opts, style="Card.TFrame")
@@ -1008,9 +1169,19 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         ttk.Label(tr, text="пусто = без обрезки · 90, 1:30, 1:02:03", style="CardMuted.TLabel").grid(
             row=0, column=5, padx=(14, 0))
 
-        lab("Папка", 4, 0)
+        lab("Скорость", 4, 0)
+        sp = ttk.Frame(opts, style="Card.TFrame")
+        sp.grid(row=4, column=1, columnspan=3, sticky="w", pady=6)
+        self.cb_aria = ttk.Combobox(sp, textvariable=self.aria_var, state="readonly",
+                                    values=ARIA2_LABELS, width=24)
+        self.cb_aria.grid(row=0, column=0, sticky="w")
+        self.cb_aria.bind("<<ComboboxSelected>>", self.on_aria_changed)
+        ttk.Label(sp, text="один файл качается в несколько соединений (aria2c — скачается сам)",
+                  style="CardMuted.TLabel").grid(row=0, column=1, padx=(12, 0))
+
+        lab("Папка", 5, 0)
         folder_row = ttk.Frame(opts, style="Card.TFrame")
-        folder_row.grid(row=4, column=1, columnspan=3, sticky="ew", pady=6)
+        folder_row.grid(row=5, column=1, columnspan=3, sticky="ew", pady=6)
         folder_row.columnconfigure(0, weight=1)
         ttk.Entry(folder_row, textvariable=self.folder_var).grid(row=0, column=0, sticky="ew")
         ttk.Button(folder_row, text="Обзор", command=self.pick_folder).grid(
@@ -1261,6 +1432,15 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
 
     # ── лог / статус ─────────────────────────────────────────────────────────
     def write_log(self, text: str) -> None:
+        text = str(text)
+        try:
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime("%H:%M:%S ")
+            with open(LOG_FILE, "a", encoding="utf-8") as fh:
+                for line in (text.rstrip("\n").splitlines() or [""]):
+                    fh.write(stamp + line + "\n")
+        except OSError:
+            pass
         self.log.configure(state="normal")
         self.log.insert("end", text.rstrip() + "\n")
         if int(self.log.index("end-1c").split(".")[0]) > 800:
@@ -1280,10 +1460,26 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         ff = "нет — установится сам" if not self.ffmpeg_path else self.ffmpeg_path
         return f"yt-dlp {ver}   ·   ffmpeg: {ff}"
 
+    def _ff_log(self, msg: str) -> None:
+        """Лог установки ffmpeg: строка в журнал + прогресс в статус-бар."""
+        self.q.put(("log", msg))
+        if "%" in msg:
+            self.q.put(("status", "Установка ffmpeg · " + msg.strip(), ACCENT))
+
     def _boot(self) -> None:
+        try:
+            self._boot_impl()
+        except Exception as exc:  # noqa: BLE001
+            self.q.put(("log", "⚠ Ошибка при запуске: " + repr(exc)))
+            self.q.put(("log", traceback.format_exc()))
+
+    def _boot_impl(self) -> None:
+        # yt-dlp
+        if not YTDLP.is_file():
+            self.q.put(("status", "Устанавливаю yt-dlp…", ACCENT))
         ok = ensure_ytdlp(lambda m: self.q.put(("log", m)))
         if not ok:
-            self.q.put(("log", "YT-DLP НЕ НАЙДЕН — положите yt-dlp.exe в папку bin рядом с программой."))
+            self.q.put(("log", "✗ yt-dlp не установлен — проверьте интернет и перезапустите программу."))
         self.q.put(("footer", self._footer_text()))
         # автообновление yt-dlp — не чаще раза в сутки
         if ok:
@@ -1292,19 +1488,30 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
             except (TypeError, ValueError):
                 last = 0.0
             if time.time() - last > 24 * 3600:
+                self.q.put(("log", f"— проверяю обновление yt-dlp (сейчас {ytdlp_version()})…"))
                 changed, msg = update_ytdlp()
                 self.cfg["ytdlp_checked"] = time.time()
                 save_config(self.cfg)
                 self.q.put(("ytdlp_result", changed, msg, True))
-        # автоустановка ffmpeg, если его нет
+        # ffmpeg: если не найден — ставим сами (один раз)
         if not self.ffmpeg_path:
-            self.q.put(("log", "FFMPEG НЕ НАЙДЕН — скачиваю автоматически (один раз)…"))
+            self.q.put(("log", "FFMPEG НЕ НАЙДЕН — устанавливаю автоматически "
+                               "(один раз, ~56 МБ, в папку bin)…"))
             self.q.put(("status", "Устанавливаю ffmpeg…", ACCENT))
-            ff, ffdir = install_ffmpeg(lambda m: self.q.put(("log", m)))
+            ff, ffdir = install_ffmpeg(self._ff_log)
             self.q.put(("ffmpeg_installed", ff, ffdir))
             self.q.put(("footer", self._footer_text()))
-        else:
-            self.q.put(("footer", self._footer_text()))
+        # aria2c — если в прошлой сессии включили ускорение
+        try:
+            want_threads = int(self.cfg.get("aria_threads") or 0)
+        except (TypeError, ValueError):
+            want_threads = 0
+        if want_threads > 0 and not self.aria2_path and not self._installing_aria:
+            self._installing_aria = True
+            self.q.put(("log", f"Ускорение включено ({want_threads} соединений) — ставлю aria2c…"))
+            self.q.put(("status", "Устанавливаю aria2c…", ACCENT))
+            path = ensure_aria2c(self._aria_log)
+            self.q.put(("aria_installed", path))
 
     def manual_update_ytdlp(self) -> None:
         if self._updating_ytdlp:
@@ -1314,7 +1521,7 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
             return
         self._updating_ytdlp = True
         self.btn_upd_yt.configure(state="disabled", text="Проверяю…")
-        self.write_log("— проверяю обновление yt-dlp…")
+        self.write_log(f"— проверяю обновление yt-dlp (сейчас {ytdlp_version()})…")
 
         def work():
             changed, msg = update_ytdlp()
@@ -1330,12 +1537,12 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
             return
         self._installing_ffmpeg = True
         self.btn_ffmpeg.configure(state="disabled", text="Скачиваю…")
-        self.write_log("— скачиваю ffmpeg…")
+        self.write_log("— устанавливаю ffmpeg…")
         self.status("Устанавливаю ffmpeg…", ACCENT)
         threading.Thread(target=self._install_ffmpeg_worker, daemon=True).start()
 
     def _install_ffmpeg_worker(self) -> None:
-        ff, ffdir = install_ffmpeg(lambda m: self.q.put(("log", m)))
+        ff, ffdir = install_ffmpeg(self._ff_log)
         self._installing_ffmpeg = False
         self.q.put(("ffmpeg_installed", ff, ffdir))
 
@@ -1371,6 +1578,14 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
                     self._on_cut_done(ev[1])
                 elif kind == "cut_error":
                     self._on_cut_error(ev[1])
+                elif kind == "aria_installed":
+                    self._installing_aria = False
+                    path = ev[1]
+                    if path:
+                        self.aria2_path = path
+                        self.status("aria2c установлен — новые задачи пойдут с ускорением", GOOD)
+                    else:
+                        self.status("aria2c не установлен — качаю обычным способом", WARN)
                 elif kind == "ytdlp_result":
                     changed, msg, auto = ev[1], ev[2], ev[3]
                     self._updating_ytdlp = False
@@ -1391,6 +1606,8 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
                     if ff:
                         self.ffmpeg_path, self.ffmpeg_dir = ff, ffdir
                         self.btn_ffmpeg.configure(text="ffmpeg есть", state="disabled")
+                        ver = ffmpeg_version(ff)
+                        self.write_log(f"  ffmpeg: {ff}" + (f" — версия {ver}" if ver else ""))
                         self.status("ffmpeg установлен — можно скачивать", GOOD)
                     else:
                         self.btn_ffmpeg.configure(text="Установить ffmpeg", state="normal")
@@ -1537,6 +1754,42 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         save_config(self.cfg)
         self._pump_tasks()
 
+    # ── ускорение загрузки (aria2c, несколько соединений на файл) ────────────
+    def aria_threads(self) -> int:
+        try:
+            return ARIA2_THREADS[ARIA2_LABELS.index(self.aria_var.get())]
+        except (ValueError, AttributeError):
+            return 0
+
+    def on_aria_changed(self, _event=None) -> None:
+        th = self.aria_threads()
+        self.cfg["aria_threads"] = th
+        save_config(self.cfg)
+        if th > 0:
+            self.write_log(f"— ускорение: {th} соединений на файл (aria2c)")
+            if not self.aria2_path and not self._installing_aria:
+                self._start_aria_install()
+            elif self.aria2_path:
+                self.status(f"Ускорение: {th} соединений на файл (aria2c)", GOOD)
+        else:
+            self.write_log("— ускорение выключено (обычная загрузка)")
+
+    def _aria_log(self, msg: str) -> None:
+        self.q.put(("log", msg))
+        if "%" in msg:
+            self.q.put(("status", "Установка aria2c · " + msg.strip(), ACCENT))
+
+    def _start_aria_install(self) -> None:
+        if self._installing_aria or self.aria2_path:
+            return
+        self._installing_aria = True
+
+        def work():
+            path = ensure_aria2c(self._aria_log)
+            self.q.put(("aria_installed", path))
+
+        threading.Thread(target=work, daemon=True).start()
+
     def trim_range(self) -> tuple[float | None, float | None]:
         start = parse_timecode(self.trim_start_var.get())
         end = parse_timecode(self.trim_end_var.get())
@@ -1605,9 +1858,19 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
             if set_lang:
                 cmd += ["--postprocessor-args",
                         f"Merger:-metadata:s:a:0 language={iso639_2(a['code'])}"]
+        threads = self.aria_threads()
+        aria = None
+        if threads > 0 and self.aria2_path and Path(self.aria2_path).is_file():
+            aria = self.aria2_path
+        if aria:
+            cmd += ["--downloader", f"aria2c:{aria}",
+                    "--downloader-args",
+                    f"aria2c:-x {threads} -s {threads} -k 1M --console-log-level=error "
+                    f"--summary-interval=0"]
         cmd.append(self.url_var.get().strip())
         return cmd, {"video": v, "audio": a, "container": container,
-                     "trim": (start, end)}
+                     "trim": (start, end), "aria": threads if aria else 0,
+                     "aria_wanted": threads}
 
     # ── очередь загрузок ─────────────────────────────────────────────────────
     def start_download(self) -> None:
@@ -1620,7 +1883,7 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
             messagebox.showerror(APP_NAME, str(exc))
             return
         self.cfg.update({"folder": self.folder_var.get(), "cookies": self.cookies_var.get(),
-                         "mode": self.mode_var.get()})
+                         "mode": self.mode_var.get(), "aria_threads": self.aria_threads()})
         save_config(self.cfg)
 
         tid = self._next_tid
@@ -1665,6 +1928,11 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
             self.write_log(f"   [{tid}] обрезка: {'начало' if t0 is None else fmt_tc(t0)} … "
                            f"{'конец' if t1 is None else fmt_tc(t1)}"
                            f"{' (точная)' if self.trim_precise_var.get() else ''}")
+        if sel.get("aria"):
+            self.write_log(f"   [{tid}] ускорение: aria2c ×{sel['aria']} соединений на файл")
+        elif sel.get("aria_wanted"):
+            self.write_log(f"   [{tid}] ⚠ aria2c ещё не установлен — качаю в 1 соединение")
+            self._start_aria_install()
 
         # готовим поле под следующую ссылку
         self.url_var.set("")

@@ -3,7 +3,7 @@
 ; Требует предварительно собранный dist\YT-RU-Helper.exe (build.ps1)
 
 #define MyAppName "YT-RU-Helper"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.2.0"
 #define MyAppPublisher "otlejal"
 #define MyAppURL "https://github.com/otlejal/yt-ru-helper"
 #define MyAppExeName "YT-RU-Helper.exe"

@@ -27,7 +27,7 @@ import urllib.request
 from pathlib import Path
 
 APP_NAME = "YT-RU-Helper"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 if getattr(sys, "frozen", False):
     # запущено как .exe (PyInstaller): exe лежит рядом с папкой bin, а ресурсы — во временной распаковке
     APP_DIR = Path(sys.executable).resolve().parent
@@ -612,6 +612,177 @@ def ensure_aria2c(log=print) -> str | None:
     return None
 
 
+# ── JS-рантайм для YouTube (n-challenge / PO token) ───────────────────────────
+QUICKJS_URL = "https://github.com/quickjs-ng/quickjs/releases/download/v0.19.0/qjs-windows-x86_64.exe"
+QUICKJS = BIN_DIR / "qjs.exe"
+EJS_ARGS = ["--remote-components", "ejs:github"]
+
+
+def _js_candidates() -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for name in ("node", "deno"):
+        exe = shutil.which(name)
+        if exe:
+            out.append((name, exe))
+            seen.add(str(Path(exe)).lower())
+    pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+    local = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    for name, p in (
+            ("node", Path(pf) / "nodejs" / "node.exe"),
+            ("node", Path(local) / "Programs" / "nodejs" / "node.exe"),
+            ("deno", Path(pf) / "Deno" / "deno.exe"),
+            ("deno", Path.home() / ".deno" / "bin" / "deno.exe")):
+        try:
+            if p.is_file() and str(p).lower() not in seen:
+                out.append((name, str(p)))
+                seen.add(str(p).lower())
+        except OSError:
+            pass
+    return out
+
+
+def find_js_runtime() -> list[str]:
+    """Аргументы yt-dlp для JS-рантайма: Node/Deno, если есть, иначе QuickJS."""
+    for name, exe in _js_candidates():
+        return ["--js-runtimes", f"{name}:{exe}"] + EJS_ARGS
+    if QUICKJS.is_file():
+        return ["--js-runtimes", f"quickjs:{QUICKJS}"] + EJS_ARGS
+    return []
+
+
+def js_runtime_label(args: list[str]) -> str:
+    if not args or len(args) < 2:
+        return ""
+    spec = args[1]
+    name, _, path = spec.partition(":")
+    return f"{name} ({path})" if path else name
+
+
+def ensure_quickjs(log=print) -> bool:
+    """Скачивает QuickJS (~1,9 МБ) в bin — запасной JS-рантайм, если нет Node/Deno."""
+    if QUICKJS.is_file():
+        return True
+    try:
+        BIN_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        log(f"Не удалось создать папку {BIN_DIR}: {exc}")
+        return False
+    try:
+        log(f"Скачиваю QuickJS → {QUICKJS}")
+        _download_file(QUICKJS_URL, QUICKJS, log, "qjs.exe")
+        res = subprocess.run([str(QUICKJS), "-e", "print(1)"], capture_output=True,
+                             creationflags=CREATE_NO_WINDOW, timeout=20)
+        if res.stdout.strip() == b"1":
+            log("✓ QuickJS готов (JS-рантайм для YouTube)")
+            return True
+        log("скачанный QuickJS не запускается")
+    except Exception as exc:  # noqa: BLE001
+        log(f"Не удалось скачать QuickJS: {exc}")
+    try:
+        QUICKJS.unlink()
+    except OSError:
+        pass
+    return False
+
+
+# ── cookies из Яндекс.Браузера (Chromium, но yt-dlp не знает имени "yandex") ───
+YANDEX_USER_DATA = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")) \
+    / "Yandex" / "YandexBrowser" / "User Data"
+YANDEX_COOKIES = CONFIG_DIR / "yandex_cookies.txt"
+YANDEX_COOKIES_TTL = 12 * 3600
+
+
+def yandex_profile_dir() -> Path | None:
+    """Профиль Яндекс.Браузера со свежей базой cookies (обычно Default)."""
+    best: tuple[Path, float] | None = None
+    try:
+        entries = list(YANDEX_USER_DATA.iterdir())
+    except OSError:
+        return None
+    for prof in entries:
+        if not prof.is_dir():
+            continue
+        ck = prof / "Network" / "Cookies"
+        if not ck.is_file():
+            ck = prof / "Cookies"
+        try:
+            if ck.is_file():
+                mt = ck.stat().st_mtime
+                if best is None or mt > best[1]:
+                    best = (prof, mt)
+        except OSError:
+            pass
+    return best[0] if best else None
+
+
+def yandex_cookies_file_ok() -> bool:
+    try:
+        return (YANDEX_COOKIES.is_file() and YANDEX_COOKIES.stat().st_size > 4096
+                and time.time() - YANDEX_COOKIES.stat().st_mtime < YANDEX_COOKIES_TTL)
+    except OSError:
+        return False
+
+
+def yandex_cookies_locked(profile: Path) -> bool:
+    ck = profile / "Network" / "Cookies"
+    if not ck.is_file():
+        ck = profile / "Cookies"
+    try:
+        with open(ck, "rb") as fh:
+            fh.read(16)
+        return False
+    except OSError:
+        return True
+
+
+def find_yandex_exe() -> str | None:
+    pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+    pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    local = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    for p in (Path(pf) / "Yandex" / "YandexBrowser" / "Application" / "browser.exe",
+              Path(pf86) / "Yandex" / "YandexBrowser" / "Application" / "browser.exe",
+              Path(local) / "Yandex" / "YandexBrowser" / "Application" / "browser.exe"):
+        try:
+            if p.is_file():
+                return str(p)
+        except OSError:
+            pass
+    return None
+
+
+def _image_running(image_name: str) -> bool:
+    try:
+        out = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {image_name}", "/NH"],
+                             capture_output=True, creationflags=CREATE_NO_WINDOW, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return image_name.lower().encode() in out.stdout.lower()
+
+
+def close_browser_gracefully(image_name: str = "browser.exe", wait_sec: float = 12.0) -> bool:
+    """Закрывает браузер: сначала вежливо (taskkill без /F), потом принудительно."""
+    if not _image_running(image_name):
+        return True
+    try:
+        subprocess.run(["taskkill", "/IM", image_name], capture_output=True,
+                       creationflags=CREATE_NO_WINDOW, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    end = time.time() + wait_sec
+    while time.time() < end:
+        if not _image_running(image_name):
+            return True
+        time.sleep(0.4)
+    try:
+        subprocess.run(["taskkill", "/F", "/IM", image_name], capture_output=True,
+                       creationflags=CREATE_NO_WINDOW, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    time.sleep(0.8)
+    return not _image_running(image_name)
+
+
 def ytdlp_version() -> str:
     try:
         out = subprocess.run([str(YTDLP), "--version"], capture_output=True,
@@ -650,12 +821,15 @@ def update_ytdlp() -> tuple[bool, str]:
 
 
 # ── разбор метаданных ─────────────────────────────────────────────────────────
-def analyze(url: str, cookies: str | None, progress=print) -> dict:
+def analyze(url: str, cookie_args: list[str] | None = None, progress=print,
+            extra_args: list[str] | None = None) -> dict:
     """Возвращает словарь с видео/аудио вариантами. Бросает RuntimeError при ошибке."""
     args = [str(YTDLP), "-J", "--no-warnings", "--no-playlist", "--no-check-formats",
             "--encoding", "utf-8"]
-    if cookies:
-        args += ["--cookies-from-browser", cookies]
+    if cookie_args:
+        args += cookie_args
+    if extra_args:
+        args += extra_args
     args.append(url)
 
     proc = spawn(args)
@@ -823,6 +997,8 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         self._installing_ffmpeg = False
         self._installing_aria = False
         self.aria2_path: str | None = str(ARIA2) if ARIA2.is_file() else None
+        self.js_args: list[str] = find_js_runtime()
+        self._quickjs_installing = False
 
         try:
             icon = resource_path("assets/icon.ico")
@@ -860,6 +1036,9 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         else:
             self.write_log("ffmpeg: не найден — установлю автоматически")
         self.write_log(f"журнал: {LOG_FILE}")
+        lbl = js_runtime_label(self.js_args)
+        if lbl:
+            self.write_log(f"JS-рантайм YouTube: {lbl}")
 
     def open_log_file(self) -> None:
         try:
@@ -1150,10 +1329,15 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         self.cb_audio.grid(row=2, column=1, sticky="ew", pady=6, padx=(0, 16))
 
         lab("Cookies", 2, 2)
-        self.cb_cookies = ttk.Combobox(opts, textvariable=self.cookies_var, state="readonly",
+        ckrow = ttk.Frame(opts, style="Card.TFrame")
+        ckrow.grid(row=2, column=3, sticky="w", pady=6)
+        self.cb_cookies = ttk.Combobox(ckrow, textvariable=self.cookies_var, state="readonly",
                                        values=["нет", "chrome", "edge", "firefox", "opera",
                                                "brave", "chromium", "yandex"], width=9)
-        self.cb_cookies.grid(row=2, column=3, sticky="w", pady=6)
+        self.cb_cookies.grid(row=0, column=0, sticky="w")
+        self.btn_cookies_refresh = ttk.Button(ckrow, text="↻ cookies", style="Sm.TButton",
+                                              command=self.refresh_cookies_now)
+        self.btn_cookies_refresh.grid(row=0, column=1, padx=(6, 0))
 
         lab("Обрезка", 3, 0)
         tr = ttk.Frame(opts, style="Card.TFrame")
@@ -1474,6 +1658,15 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
             self.q.put(("log", traceback.format_exc()))
 
     def _boot_impl(self) -> None:
+        # JS-рантайм для YouTube (n-challenge / PO token): Node/Deno, иначе QuickJS (~2 МБ)
+        js_args = find_js_runtime()
+        if not js_args:
+            self.q.put(("log", "JS-рантайм для YouTube (Node/Deno) не найден — "
+                               "ставлю QuickJS (~2 МБ)…"))
+            self.q.put(("status", "Устанавливаю QuickJS…", ACCENT))
+            if ensure_quickjs(lambda m: self.q.put(("log", m))):
+                js_args = find_js_runtime()
+        self.q.put(("js_runtime", js_args))
         # yt-dlp
         if not YTDLP.is_file():
             self.q.put(("status", "Устанавливаю yt-dlp…", ACCENT))
@@ -1586,6 +1779,14 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
                         self.status("aria2c установлен — новые задачи пойдут с ускорением", GOOD)
                     else:
                         self.status("aria2c не установлен — качаю обычным способом", WARN)
+                elif kind == "js_runtime":
+                    self.js_args = ev[1] or []
+                    lbl = js_runtime_label(self.js_args)
+                    if lbl:
+                        self.write_log(f"JS-рантайм YouTube: {lbl}")
+                    else:
+                        self.write_log("⚠ JS-рантайм для YouTube не найден — часть видео может "
+                                       "не открыться (нужен Node.js/Deno или QuickJS)")
                 elif kind == "ytdlp_result":
                     changed, msg, auto = ev[1], ev[2], ev[3]
                     self._updating_ytdlp = False
@@ -1653,6 +1854,16 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         if self.analyzing:
             self._pending_url = url
             return
+        if self.cookies_var.get() == "yandex":
+            if not self._prepare_yandex_cookies(force=False):
+                self.status("Без cookies Яндекс.Браузера видео может не открыться", WARN)
+                return
+        try:
+            cookie_args = self._cookie_args()
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror(APP_NAME, str(exc))
+            return
+        extra_args = self.js_args or find_js_runtime()
         self.analyzing = True
         self._pending_url = None
         self.info = None
@@ -1662,12 +1873,113 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         self.lbl_lang.configure(text="")
         self.status("Читаю метаданные…", ACCENT)
         self.write_log(f"— проверяю {url}")
-        cookies = None if self.cookies_var.get() == "нет" else self.cookies_var.get()
-        threading.Thread(target=self._analyze_worker, args=(url, cookies), daemon=True).start()
+        threading.Thread(target=self._analyze_worker,
+                         args=(url, cookie_args, extra_args), daemon=True).start()
 
-    def _analyze_worker(self, url: str, cookies: str | None) -> None:
+    # ── cookies: yt-dlp + Яндекс.Браузер (через chromium-профиль) ───────────────
+    def _ensure_js_args_now(self) -> list[str]:
+        args = find_js_runtime()
+        if args and not self.js_args:
+            self.js_args = args
+        return args
+
+    def _cookie_args(self) -> list[str]:
+        """Аргументы yt-dlp для выбранного источника cookies."""
+        c = self.cookies_var.get()
+        if c == "нет":
+            return []
+        if c == "yandex":
+            if not YANDEX_COOKIES.is_file():
+                raise RuntimeError("Cookies Яндекс.Браузера ещё не получены — нажмите «Проверить» "
+                                   "с выбранным «yandex» или кнопку «↻ cookies».")
+            return ["--cookies", str(YANDEX_COOKIES)]
+        return ["--cookies-from-browser", c]
+
+    def refresh_cookies_now(self) -> None:
+        """Кнопка «↻ cookies»: перечитать cookies (для Яндекса — заново из профиля)."""
+        if self.cookies_var.get() != "yandex":
+            self.status("Кнопка «↻ cookies» нужна для источника «yandex»", MUTED)
+            return
+        if self._prepare_yandex_cookies(force=True):
+            self.status("Cookies из Яндекс.Браузера обновлены", GOOD)
+
+    def _export_yandex_cookies(self, profile: Path) -> bool:
+        """Экспортирует cookies профиля Яндекс.Браузера в Netscape-файл силами yt-dlp."""
         try:
-            info = analyze(url, cookies, lambda m: self.q.put(("log", m)))
+            YANDEX_COOKIES.unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        url = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+        args = [str(YTDLP), "--no-warnings", "--no-playlist", "--skip-download",
+                "--ignore-no-formats-error",
+                "--cookies-from-browser", f"chromium:{profile}",
+                "--cookies", str(YANDEX_COOKIES), url]
+        try:
+            proc = spawn(args)
+            proc.communicate(timeout=120)
+        except (OSError, subprocess.SubprocessError) as exc:
+            self.write_log(f"⚠ экспорт cookies: {exc}")
+        try:
+            return YANDEX_COOKIES.is_file() and YANDEX_COOKIES.stat().st_size > 4096
+        except OSError:
+            return False
+
+    def _prepare_yandex_cookies(self, force: bool = False) -> bool:
+        """Готовит файл cookies из Яндекс.Браузера. Если браузер открыт — предлагает
+        закрыть его на несколько секунд и открывает обратно."""
+        if not force and yandex_cookies_file_ok():
+            return True
+        prof = yandex_profile_dir()
+        if not prof:
+            messagebox.showerror(APP_NAME,
+                                 "Яндекс.Браузер не найден на этом компьютере.\n"
+                                 "Выберите другой браузер в поле «Cookies» или «нет».")
+            return False
+        browser_exe = None
+        if yandex_cookies_locked(prof):
+            if not messagebox.askyesno(
+                    APP_NAME,
+                    "Яндекс.Браузер сейчас открыт и не отдаёт файл cookies.\n\n"
+                    "Закрыть его на несколько секунд, чтобы взять cookies?\n"
+                    "Программа сама откроет браузер обратно — вкладки восстановятся."):
+                return False
+            browser_exe = find_yandex_exe()
+            self.status("Закрываю Яндекс.Браузер для чтения cookies…", ACCENT)
+            self.write_log("— закрываю Яндекс.Браузер на время чтения cookies…")
+            self.update()
+            close_browser_gracefully("browser.exe", 12.0)
+            time.sleep(0.8)
+        try:
+            self.status("Читаю cookies из Яндекс.Браузера…", ACCENT)
+            self.update()
+            ok = self._export_yandex_cookies(prof)
+        finally:
+            if browser_exe:
+                try:
+                    subprocess.Popen([browser_exe], close_fds=True)
+                    self.write_log("— Яндекс.Браузер открыт снова")
+                except OSError as exc:
+                    self.write_log(f"⚠ не удалось открыть Яндекс.Браузер обратно: {exc}")
+        if ok:
+            try:
+                size = YANDEX_COOKIES.stat().st_size
+            except OSError:
+                size = 0
+            self.write_log(f"✓ cookies из Яндекс.Браузера получены ({fmt_bytes(size)})")
+            return True
+        self.status("Не удалось получить cookies", BAD)
+        messagebox.showerror(APP_NAME,
+                             "Не удалось прочитать cookies из Яндекс.Браузера.\n"
+                             "Проверьте, что браузер закрыт, и нажмите «↻ cookies» ещё раз.")
+        return False
+
+    def _analyze_worker(self, url: str, cookie_args: list[str], extra_args: list[str]) -> None:
+        try:
+            info = analyze(url, cookie_args, lambda m: self.q.put(("log", m)), extra_args)
             self.q.put(("analyzed", info))
         except Exception as exc:  # noqa: BLE001
             self.q.put(("analyze_error", f"Не удалось прочитать видео:\n{exc}"))
@@ -1817,8 +2129,8 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
                "-o", str(folder / name)]
         if self.ffmpeg_dir:
             cmd += ["--ffmpeg-location", self.ffmpeg_dir]
-        if self.cookies_var.get() != "нет":
-            cmd += ["--cookies-from-browser", self.cookies_var.get()]
+        cmd += self._cookie_args()
+        cmd += (self.js_args or self._ensure_js_args_now())
 
         if trimmed:
             section = f"*{'0' if start is None else fmt_tc(start)}-" \

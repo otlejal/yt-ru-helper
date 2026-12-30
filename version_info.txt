@@ -1,8 +1,8 @@
 # Ресурс версии для YT-RU-Helper.exe (PyInstaller --version-file)
 VSVersionInfo(
     ffi=FixedFileInfo(
-        filevers=(1, 1, 0, 0),
-        prodvers=(1, 1, 0, 0),
+        filevers=(1, 2, 0, 0),
+        prodvers=(1, 2, 0, 0),
         mask=0x3F,
         flags=0x0,
         OS=0x40004,
@@ -18,12 +18,12 @@ VSVersionInfo(
                     [
                         StringStruct("CompanyName", "otlejal"),
                         StringStruct("FileDescription", "YT-RU-Helper — YouTube: видео, звук, очередь"),
-                        StringStruct("FileVersion", "1.1.0"),
+                        StringStruct("FileVersion", "1.2.0"),
                         StringStruct("InternalName", "YT-RU-Helper"),
                         StringStruct("LegalCopyright", "MIT License"),
                         StringStruct("OriginalFilename", "YT-RU-Helper.exe"),
                         StringStruct("ProductName", "YT-RU-Helper"),
-                        StringStruct("ProductVersion", "1.1.0"),
+                        StringStruct("ProductVersion", "1.2.0"),
                     ],
                 )
             ]
